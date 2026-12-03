@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# Preserve the exact upstream bytes of the checksum-pinned schemas.
+/src/rsa_auditor/resources/schemas/*.schema.json -text
