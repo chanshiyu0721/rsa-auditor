@@ -11,6 +11,10 @@
 
 `--llm` sends bounded finding evidence to the configured provider only after local redaction. This pattern-based filter covers recognized PEM private-key blocks, tokens, credential-bearing URLs, and long hexadecimal key strings. Use offline mode for material that must stay local. The optional audit cache stores validated audit decisions.
 
+## Waivers and SARIF
+
+A waiver policy is a local input for reporting and gate evaluation. Waiver details stay in the audit reports. SARIF uses sanitized findings, repository-relative locations, and a generic justification for active waivers. GitHub Code Scanning upload runs only on an explicit workflow dispatch with `upload_sarif` enabled.
+
 ## Report a vulnerability
 
 Use **Report a vulnerability** when the repository offers private reporting. For ordinary bugs, questions, or a request for a private contact, use Issues. Keep vulnerability details in the private report. [Security Advisories](https://github.com/chanshiyu0721/rsa-auditor/security/advisories) · [GitHub Issues](https://github.com/chanshiyu0721/rsa-auditor/issues) · [GitHub private reporting guidance](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately)

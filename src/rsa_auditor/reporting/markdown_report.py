@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..auditor.knowledge import _sources
 from ..auditor.schemas import AuditedFinding, AuditMode
+from ..auditor.waivers import WaiverAnnotation, expiry_warning
 from ..models import Confidence, LineNumber, RawFinding, ScanSummary
 from ..pqc import is_classical_audit_asset, is_pqc_algorithm
 from ..security.redactor import redact_text
@@ -52,6 +53,7 @@ class FindingEvidence(BaseModel):
 
 class ReportFinding(AuditedFinding):
     evidence: FindingEvidence
+    waiver: WaiverAnnotation | None = None
 
 
 class AuditDocument(BaseModel):
@@ -136,6 +138,14 @@ def _reference_url(url: str) -> str:
     return url
 
 
+def _waiver_text(waiver: WaiverAnnotation) -> str:
+    state = "已豁免（门禁跳过）" if waiver.active else "**豁免已过期，需重新评审**"
+    return (
+        f"{state} · 负责人：{_escape(waiver.owner)} · 到期：{_escape(waiver.expires)}"
+        f" · 原因：{_escape(waiver.reason)}"
+    )
+
+
 def render_markdown(document: AuditDocument) -> str:
     """Render only selected evidence fields, never source snippets."""
     tiers = ("P0", "P1", "P2", "P3")
@@ -160,10 +170,18 @@ def render_markdown(document: AuditDocument) -> str:
         f"- 资产类型概览：经典待评估资产 {classical} 条 / 已采用 PQC 或混合资产 {pqc} 条 / 测试忽略 {ignored_tests} 条",
         f"- 本地审查证据脱敏命中：{document.redacted_count}",
         f"- Semgrep：{'已跳过' if summary.semgrep_skipped else '已运行本地规则'}",
+    ]
+    active = sum(item.waiver is not None and item.waiver.active for item in document.findings)
+    expired = sum(item.waiver is not None and not item.waiver.active for item in document.findings)
+    if active or expired:
+        lines.append(f"- 豁免命中：有效 {active} 条 / 已过期 {expired} 条")
+    if expired:
+        lines.extend(["", f"> **警告：{expiry_warning(expired)}**"])
+    lines.extend([
         "", "本报告基于静态证据。运行版本、线上握手和证书链信任状态由维护团队另行核对。",
         "", "## 优先级与建议分布", "",
         "| 优先级 | 数量 |", "| --- | ---: |",
-    ]
+    ])
     lines.extend(f"| {tier} | {counts[tier]} |" for tier in tiers)
     lines.extend(["", "| 建议标签 | 数量 |", "| --- | ---: |"])
     lines.extend(f"| {_escape(action)} | {count} |" for action, count in sorted(actions.items()))
@@ -175,7 +193,8 @@ def render_markdown(document: AuditDocument) -> str:
         for mode, count in sorted(summary.parser_modes.items()):
             lines.append(f"- {_escape(mode)}：{count}")
     for warning in summary.warnings + document.warnings:
-        lines.append(f"- {_escape(warning)}")
+        if not expired or warning != expiry_warning(expired):
+            lines.append(f"- {_escape(warning)}")
     if summary.dependencies:
         lines.extend([
             "", "### 声明的库与运行时", "", "| 位置 | 库 / 运行时 | 声明 | 记录类型 |",
@@ -210,6 +229,8 @@ def render_markdown(document: AuditDocument) -> str:
             f"- 风险依据：{_escape(item.rationale)}",
             f"- 人工核对：{_escape(item.migration_notes)}",
         ])
+        if item.waiver is not None:
+            lines.append(f"- 豁免：{_waiver_text(item.waiver)}")
         for reference in item.references:
             # Audited JSON supplied to report may have been edited since the scan.
             if (reference.title, reference.url, reference.source_version) not in known_references:

@@ -2,29 +2,52 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from collections import defaultdict
+from collections.abc import Iterator
+from pathlib import Path, PurePosixPath
 import re
 
+from ..models import RawFinding
 from .base import (
-    BaseScanner, ScanResult, Source, c_like_source, code_only,
-    curve_parameters, occurrence, tls_curve_evidence,
+    BaseScanner, CLikeSource, ScanResult, Source, c_like_source, code_only,
+    curve_parameters, is_test_path, occurrence, tls_curve_evidence,
 )
 
 
 _IMPORT_LINE = re.compile(r'(?m)^\s*(?:import[ \t]+)?(?:(\w+|\.)[ \t]+)?"([^"\r\n]+)"')
 _IMPORT_BLOCK = re.compile(r'(?ms)^[ \t]*import[ \t]*\((.*?)\)')
 _IMPORT_DIRECT = re.compile(r'(?m)^[ \t]*import[ \t]+(?:(\w+|\.)[ \t]+)?"([^"\r\n]+)"')
+_PACKAGE = re.compile(r"(?m)^[ \t]*package[ \t]+(\w+)")
 _VERSION = re.compile(r'(?m)^[ \t]*go[ \t]+(\d+\.\d+(?:\.\d+)?)(?=\s|$)')
 _TLS_POLICY = re.compile(r'\b(CurvePreferences|CipherSuites|MinVersion|MaxVersion)\s*:\s*')
 _TLS_VERSION = {"TLS10": "TLS-1.0", "TLS11": "TLS-1.1", "TLS12": "TLS-1.2", "TLS13": "TLS-1.3"}
 _CIRCL_API = re.compile(r'\b(kyber(?:512|768|1024)?|dilithium(?:2|3|5)?|mode[235]|x25519kyber768draft00)\b', re.I)
+_CERTIFICATE_APIS = {"crypto/x509": r"CreateCertificate(?:Request)?|Sign", "crypto/tls": "X509KeyPair"}
+_RSA_CIPHER_APIS = r"EncryptPKCS1v15|DecryptPKCS1v15(?:SessionKey)?|EncryptOAEP|DecryptOAEP"
+_GENERATORS = {"crypto/rsa", "crypto/ecdsa"}
+_Package = tuple[PurePosixPath, str, bool]
 
 
-def _imports(text: str) -> dict[str, str]:
-    clauses = [match.groups() for match in _IMPORT_DIRECT.finditer(text)]
+def _imports(text: str, masked: str) -> dict[str, str]:
+    # The keyword must be outside a quoted string, even in the lexical fallback.
+    clauses = [
+        match.groups() for match in _IMPORT_DIRECT.finditer(text)
+        if masked[match.start():match.end()].lstrip().startswith("import")
+    ]
     for block in _IMPORT_BLOCK.finditer(text):
-        clauses.extend(match.groups() for match in _IMPORT_LINE.finditer(block[1]))
+        if masked[block.start():block.start(1)].lstrip().startswith("import"):
+            clauses.extend(match.groups() for match in _IMPORT_LINE.finditer(block[1]))
     return {name or module.split("/")[-1]: module for name, module in clauses if name != "_"}
+
+
+def _api_calls(parsed: CLikeSource, masked: str, alias: str, names: str) -> Iterator[re.Match[str]]:
+    prefix = "" if alias == "." else re.escape(alias) + r"\s*\.\s*"
+    for match in re.finditer(r"\b" + prefix + "(" + names + r")\s*\(", masked):
+        previous = match.start() - 1
+        while previous >= 0 and masked[previous].isspace():
+            previous -= 1
+        if (previous < 0 or masked[previous] != ".") and parsed.has_structure(match.start(), "call_expression"):
+            yield match
 
 
 def _go_value(text: str, offset: int) -> str:
@@ -48,15 +71,24 @@ def go_version(text: str) -> tuple[int, str] | None:
 
 
 class GoScanner(BaseScanner):
+    def __init__(self) -> None:
+        self._file_packages: dict[str, _Package] = {}
+        self._package_usage: dict[_Package, set[str]] = defaultdict(set)
+
     def supports(self, path: Path) -> bool:
         return path.suffix.casefold() == ".go"
 
     def scan(self, source: Source) -> ScanResult:
         parsed = c_like_source(source, "go")
         masked = code_only(parsed.text)
-        imports = _imports(parsed.text)
+        imports = _imports(parsed.text, masked)
         result = ScanResult(parser_mode=parsed.mode)
         common = {"scanner": "go_scanner", "language": "go"}
+        usage = self._usage_evidence(parsed, masked, imports)
+        if package := _PACKAGE.search(masked):
+            package_key = (PurePosixPath(source.relative).parent, package[1], is_test_path(source.relative))
+            self._file_packages[source.relative] = package_key
+            self._package_usage[package_key].update(usage)
 
         for alias, library in imports.items():
             if library == "crypto/rsa":
@@ -70,16 +102,7 @@ class GoScanner(BaseScanner):
                 continue
             else:
                 continue
-            prefix = "" if alias == "." else re.escape(alias) + r"\s*\.\s*"
-            for match in re.finditer(r"\b" + prefix + "(" + names + r")\s*\(", masked):
-                if not parsed.has_structure(match.start(), "call_expression"):
-                    continue
-                if alias == ".":
-                    previous = match.start() - 1
-                    while previous >= 0 and masked[previous].isspace():
-                        previous -= 1
-                    if previous >= 0 and masked[previous] == ".":
-                        continue
+            for match in _api_calls(parsed, masked, alias, names):
                 name = match[1]
                 call = masked[match.end():match.end() + 220].split("\n", 1)[0]
                 role = (
@@ -105,16 +128,54 @@ class GoScanner(BaseScanner):
                     curve = parameters[1] if parameters else None
                     bits = parameters[2] if parameters else None
                     algorithm = f"ECDSA-{parameters[0]}" if parameters else "ECDSA"
+                inferred = role == "key_generation" and self._signature_evidence(library, usage)
                 result.findings.append(occurrence(
                     parsed, match, **common, symbol_name=f"{alias}.{name}" if alias != "." else name,
                     algorithm=algorithm, asset_type="algorithm", key_size=bits, curve=curve,
-                    usage_hint=role, library=library, confidence="high",
+                    usage_hint="signature" if inferred else role, library=library,
+                    confidence="medium" if inferred else "high",
                 ))
 
         tls_aliases = [alias for alias, library in imports.items() if library == "crypto/tls"]
         if tls_aliases:
             self._tls(parsed, masked, result, tls_aliases)
         return result
+
+    @staticmethod
+    def _usage_evidence(parsed: CLikeSource, masked: str, imports: dict[str, str]) -> set[str]:
+        observed = set()
+        for alias, library in imports.items():
+            if library in _CERTIFICATE_APIS and next(
+                _api_calls(parsed, masked, alias, _CERTIFICATE_APIS[library]), None,
+            ):
+                observed.add("certificate")
+            if library == "crypto/rsa" and next(_api_calls(parsed, masked, alias, _RSA_CIPHER_APIS), None):
+                observed.add("rsa_encryption")
+        if any(
+            parsed.has_structure(match.start(), "call_expression")
+            for match in re.finditer(r"\.\s*ECDH\s*\(", masked)
+        ):
+            observed.add("ecdh")
+        return observed
+
+    @staticmethod
+    def _signature_evidence(library: str | None, usage: set[str]) -> bool:
+        if "certificate" not in usage:
+            return False
+        if library == "crypto/rsa":
+            return "rsa_encryption" not in usage
+        return library == "crypto/ecdsa" and "ecdh" not in usage
+
+    def with_package_usage(self, findings: list[RawFinding]) -> list[RawFinding]:
+        """Infer Go key purpose using evidence from files in the same local package."""
+        for index, finding in enumerate(findings):
+            if finding.scanner != "go_scanner" or finding.library not in _GENERATORS:
+                continue
+            if finding.usage_hint != "key_generation" or not (package := self._file_packages.get(finding.file_path)):
+                continue
+            if self._signature_evidence(finding.library, self._package_usage[package]):
+                findings[index] = finding.model_copy(update={"usage_hint": "signature", "confidence": "medium"})
+        return findings
 
     @staticmethod
     def _circl(parsed, masked: str, result: ScanResult, alias: str, module: str) -> None:

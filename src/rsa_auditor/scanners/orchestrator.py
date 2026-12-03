@@ -15,6 +15,7 @@ from .cert_scanner import CertificateScanner
 from .config_scanner import ConfigScanner, DependencyScanner
 from .go_scanner import GoScanner
 from .java_c_scanner import JavaCScanner
+from .js_ts_scanner import JsTsScanner
 from .python_scanner import PythonScanner
 from .semgrep_adapter import run_semgrep
 
@@ -134,12 +135,14 @@ class _VersionIndex:
 
 
 def scan_repository(
-    root: Path, *, exclude: tuple[str, ...] = (),
+    root: Path, *, exclude: tuple[str, ...] = (), skip_files: tuple[str, ...] = (),
 ) -> tuple[list[RawFinding], ScanSummary]:
     """Scan supported local files in a directory, returning assets and coverage evidence."""
     root = _root(root)
     exclude = tuple(pattern.replace("\\", "/") for pattern in exclude)
-    scanners = (PythonScanner(), GoScanner(), JavaCScanner(), ConfigScanner())
+    excluded_files = frozenset(skip_files)
+    go_scanner = GoScanner()
+    scanners = (PythonScanner(), go_scanner, JavaCScanner(), JsTsScanner(), ConfigScanner())
     certificate = CertificateScanner()
     dependencies_scanner = DependencyScanner()
     warnings: list[str] = []
@@ -150,12 +153,14 @@ def scan_repository(
     supplement_candidates: list[Path] = []
 
     for path in _paths(root, exclude, warnings):
+        relative = path.relative_to(root).as_posix()
+        if relative in excluded_files:
+            continue
         scanner = next((item for item in scanners if item.supports(path)), None)
         is_certificate = certificate.supports(path)
         is_dependency = dependencies_scanner.supports(path)
         if scanner is None and not is_certificate and not is_dependency:
             continue
-        relative = path.relative_to(root).as_posix()
         try:
             if is_certificate and path.suffix.casefold() == ".key":
                 # Preserve presence metadata without opening private-key files.
@@ -203,6 +208,7 @@ def scan_repository(
         if result.parser_mode:
             parser_modes[result.parser_mode] += 1
 
+    findings = go_scanner.with_package_usage(findings)
     supplemental, semgrep_skipped = run_semgrep(
         root, supplement_candidates, lambda path: _text_source(root, path, _read(root, path))
     )

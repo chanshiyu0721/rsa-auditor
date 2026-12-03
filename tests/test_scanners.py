@@ -44,7 +44,7 @@ def test_golden_inventory(scan_target, monkeypatch):
         ("certs/server_rsa2048.crt", "RSA-2048"),
     }
     assert expected.issubset(assets)
-    assert summary.files_scanned == 10
+    assert summary.files_scanned == 13
     assert summary.semgrep_skipped
     assert any("semgrep_skipped=True" in message for message in summary.warnings)
 

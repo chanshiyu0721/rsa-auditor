@@ -105,10 +105,17 @@ def _properties_for_algorithm(
     return result
 
 
+def occurrence_finding_property(location: str, line: int, symbol: str) -> str:
+    """Identify a position without putting raw text into a property key."""
+    identity = json.dumps((location, line, symbol), ensure_ascii=False).encode("utf-8")
+    return f"rsa-auditor:occurrence-finding-id:{sha256(identity).hexdigest()}"
+
+
 def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str, Any]:
     """Build an inventory with stable asset references and sanitized occurrences."""
     components: dict[str, dict[str, Any]] = {}
     evidence: dict[str, dict[tuple[str, int, str], dict[str, Any]]] = {}
+    finding_ids: dict[str, dict[tuple[str, int, str], set[str]]] = {}
 
     def add_asset(ref: str, name: str, properties: dict[str, Any], finding: RawFinding) -> None:
         if ref not in components:
@@ -119,10 +126,13 @@ def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str,
                 "cryptoProperties": properties,
             }
             evidence[ref] = {}
+            finding_ids[ref] = {}
         location = _safe(finding.file_path)
         symbol = _safe(finding.symbol_name)
         occurrence = {"location": location, "line": finding.start_line, "symbol": symbol}
-        evidence[ref][(location, finding.start_line, symbol)] = occurrence
+        position = (location, finding.start_line, symbol)
+        evidence[ref][position] = occurrence
+        finding_ids[ref].setdefault(position, set()).add(finding.finding_id)
 
     def add_algorithm(
         name: str,
@@ -231,6 +241,13 @@ def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str,
     for ref, component in components.items():
         occurrences = evidence[ref]
         component["evidence"] = {"occurrences": [occurrences[key] for key in sorted(occurrences)]}
+        positions = finding_ids[ref]
+        properties = [
+            {"name": occurrence_finding_property(*key), "value": next(iter(positions[key]))}
+            for key in sorted(positions) if len(positions[key]) == 1
+        ]
+        if properties:
+            component["properties"] = properties
     return {
         "$schema": _SCHEMA,
         "bomFormat": "CycloneDX",

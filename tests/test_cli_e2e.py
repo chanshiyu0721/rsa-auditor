@@ -308,3 +308,76 @@ def test_report_rerender_defangs_markup_and_keeps_only_packaged_citations(scan_t
     assert "www[.]audit-forged.invalid" in rendered
     assert "reader[@]audit-forged.invalid" in rendered
     assert set(re.findall(r'href="([^"]+)"', rendered)) == allowed_links
+
+
+def test_scan_sarif_and_waiver_policy_keep_inventory_and_control_gate(scan_target, tmp_path):
+    baseline_dir = tmp_path / "baseline"
+    scan_args = ["scan", str(scan_target), "--no-llm", "--fail-on", "P0", "--output-dir"]
+    unwaived = runner.invoke(app, [*scan_args, str(baseline_dir)])
+    assert unwaived.exit_code == 2, unwaived.output
+
+    baseline = json.loads((baseline_dir / "audited_findings.json").read_text(encoding="utf-8"))
+    p0 = [finding for finding in baseline["findings"] if finding["hndl_risk_tier"] == "P0"]
+    assert len(p0) >= 2
+    selectors = [{"finding_id": p0[0]["finding_id"]}] + [
+        {"file_path": item["evidence"]["file_path"], "algorithm": item["evidence"]["algorithm"]}
+        for item in p0[1:]
+    ]
+    policy = scan_target / "[approved].yaml"
+
+    def write_policy(expires):
+        entries = [
+            {**selector, "owner": "Platform team", "reason": "Reviewed transition", "expires": expires}
+            for selector in selectors
+        ]
+        policy.write_text(json.dumps({"waivers": entries}), encoding="utf-8")
+
+    write_policy("2099-12-31")
+    before = file_snapshot(scan_target)
+    active_dir = tmp_path / "with-waivers"
+    active = runner.invoke(app, [*scan_args, str(active_dir), "--sarif", "--waivers", str(policy)])
+    assert active.exit_code == 0, active.output
+    assert file_snapshot(scan_target) == before
+    audited = json.loads((active_dir / "audited_findings.json").read_text(encoding="utf-8"))
+    p0_ids = {item["finding_id"] for item in p0}
+    assert {item["finding_id"] for item in audited["findings"]} == {item["finding_id"] for item in baseline["findings"]}
+    assert {item["finding_id"] for item in audited["findings"] if (item.get("waiver") or {}).get("active")} == p0_ids
+    assert audited["summary"]["files_scanned"] == baseline["summary"]["files_scanned"]
+    assert json.loads((active_dir / "cbom.json").read_text(encoding="utf-8"))["components"] == (
+        json.loads((baseline_dir / "cbom.json").read_text(encoding="utf-8"))["components"]
+    )
+    checked = runner.invoke(app, ["validate-cbom", str(active_dir / "cbom.json")])
+    assert checked.exit_code == 0, checked.output
+    sarif = json.loads((active_dir / "results.sarif").read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["results"]
+    report = active_dir / "audit_report.md"
+    assert "Platform team" in report.read_text(encoding="utf-8")
+    rerendered = tmp_path / "with-waivers.md"
+    replay = runner.invoke(app, ["report", str(active_dir / "audited_findings.json"), "--output", str(rerendered)])
+    assert replay.exit_code == 0, replay.output
+    assert rerendered.read_bytes() == report.read_bytes()
+
+    write_policy("2000-01-01")
+    expired_dir = tmp_path / "expired"
+    expired = runner.invoke(app, [*scan_args, str(expired_dir), "--waivers", str(policy)])
+    assert expired.exit_code == 2, expired.output
+    assert "豁免已过期" in (expired_dir / "audit_report.md").read_text(encoding="utf-8")
+
+
+def test_waiver_policy_is_protected_from_cli_output_aliases(scan_target, tmp_path):
+    output = tmp_path / "reports"
+    output.mkdir()
+    policy = output / "results.sarif"
+    policy.write_text("waivers: []\n", encoding="utf-8")
+    scan = runner.invoke(app, ["scan", str(scan_target), "--output-dir", str(output), "--sarif", "--waivers", str(policy)])
+    assert scan.exit_code == 1, scan.output
+    assert "waiver file must be separate" in scan.output
+    assert policy.read_text(encoding="utf-8") == "waivers: []\n"
+
+    snapshot = tmp_path / "before.json"
+    snapshot.write_text("{}", encoding="utf-8")
+    compared = runner.invoke(app, ["diff", str(snapshot), str(snapshot), "--output", str(policy), "--waivers", str(policy)])
+    assert compared.exit_code == 1, compared.output
+    assert "separate from inputs" in compared.output
+    assert policy.read_text(encoding="utf-8") == "waivers: []\n"

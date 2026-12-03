@@ -1,0 +1,12 @@
+{
+  "name": "cbom-js-fixtures",
+  "private": true,
+  "dependencies": {
+    "ethers": "6.15.0",
+    "jsonwebtoken": "^9.0.2",
+    "viem": "^2.36.0"
+  },
+  "devDependencies": {
+    "@noble/secp256k1": "3.0.0"
+  }
+}

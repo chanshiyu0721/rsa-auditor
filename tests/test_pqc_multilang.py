@@ -9,6 +9,75 @@ from rsa_auditor.cbom import build_cbom, validate_cbom
 from rsa_auditor.scanners import base
 from rsa_auditor.scanners.go_scanner import GoScanner
 from rsa_auditor.scanners.java_c_scanner import JavaCScanner
+from rsa_auditor.scanners.orchestrator import scan_repository
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["configured-parser", "forced-fallback"])
+def test_go_key_generation_uses_local_certificate_evidence(tmp_path, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.setattr(base, "_tree_parser", lambda _language: None)
+    path = tmp_path / "cert.go"
+    source = base.Source(path, "cert.go", """
+package cert
+import (
+    "crypto/rsa"
+    certlib "crypto/x509"
+)
+func makeKey() { rsa.GenerateKey(random, 2048) }
+func request() { certlib.CreateCertificateRequest(random, template, key) }
+""")
+    finding, = GoScanner().scan(source).findings
+    assert (finding.algorithm, finding.usage_hint, finding.confidence) == ("RSA-2048", "signature", "medium")
+
+
+def test_go_package_usage_does_not_use_test_or_conflicting_evidence(tmp_path):
+    generator = """
+package sample
+import (
+    "crypto/rsa"
+    "crypto/ecdsa"
+    "crypto/elliptic"
+)
+func keys() {
+    rsa.GenerateKey(random, 2048)
+    ecdsa.GenerateKey(elliptic.P256(), random)
+}
+"""
+    certificate = """
+package sample
+import transport "crypto/tls"
+func cert() { transport.X509KeyPair(certPEM, keyPEM) }
+"""
+    for group in ("production", "isolated", "conflicting", "other-package", "other-directory"):
+        directory = tmp_path / group
+        directory.mkdir()
+        (directory / "keys.go").write_text(generator, encoding="utf-8")
+    (tmp_path / "production/cert.go").write_text(certificate, encoding="utf-8")
+    (tmp_path / "isolated/cert_test.go").write_text(certificate, encoding="utf-8")
+    (tmp_path / "conflicting/cert.go").write_text(certificate, encoding="utf-8")
+    (tmp_path / "conflicting/encrypt.go").write_text(
+        'package sample\nimport "crypto/rsa"\nfunc encrypt() { rsa.EncryptOAEP(hash, random, public, data, nil) }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "other-package/cert.go").write_text(
+        certificate.replace("package sample", "package different"), encoding="utf-8",
+    )
+    (tmp_path / "other-directory/cert.go").write_text(
+        f"package sample\nvar fake = `{certificate}`\n", encoding="utf-8",
+    )
+
+    findings, _ = scan_repository(tmp_path)
+    usage = {
+        (item.file_path, item.algorithm): item.usage_hint
+        for item in findings if item.symbol_name.endswith(".GenerateKey")
+    }
+    assert usage["production/keys.go", "RSA-2048"] == "signature"
+    assert usage["production/keys.go", "ECDSA-P256"] == "signature"
+    assert usage["conflicting/keys.go", "RSA-2048"] == "key_generation"
+    assert usage["conflicting/keys.go", "ECDSA-P256"] == "signature"
+    for group in ("isolated", "other-package", "other-directory"):
+        assert usage[f"{group}/keys.go", "RSA-2048"] == "key_generation"
+        assert usage[f"{group}/keys.go", "ECDSA-P256"] == "key_generation"
 
 
 def _scan(scanner, name, code, language, fallback, monkeypatch):

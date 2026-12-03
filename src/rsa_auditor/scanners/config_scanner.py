@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from configparser import ConfigParser, Error as ConfigError
+import json
 from pathlib import Path
 import re
 import tomllib
@@ -37,6 +38,32 @@ _REQUIREMENT = re.compile(
     r'(?:\s*,\s*(?:===|==|>=|<=|!=|~=|>|<)\s*[\d][\w.*!+-]*)*)?'
     r'\s*(?=$|[#;])'
 )
+_NPM_LIBRARIES = {
+    "jsonwebtoken", "jose", "ethers", "viem", "@noble/secp256k1", "secp256k1",
+}
+_NPM_PART = r"(?:[~^]|<=?|>=?|=)?[vV]?(?:[0-9]+|[xX*])(?:\.(?:[0-9]+|[xX*])){0,2}(?:[-+][0-9A-Za-z.+-]+)?"
+_NPM_VERSION = re.compile(rf"{_NPM_PART}(?:(?: *\|\| *| +- +| +){_NPM_PART})*\Z")
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+
+
+def _json_members(text: str, offset: int, decoder: json.JSONDecoder):
+    """Read the keys of one validated JSON object and keep source offsets."""
+    cursor = _JSON_SPACE.match(text, offset).end()
+    if text[cursor] != "{":
+        raise ValueError("package.json object expected")
+    cursor = _JSON_SPACE.match(text, cursor + 1).end()
+    while text[cursor] != "}":
+        position = cursor
+        key, end = decoder.raw_decode(text, cursor)
+        colon = _JSON_SPACE.match(text, end).end()
+        value_start = _JSON_SPACE.match(text, colon + 1).end()
+        value, end = decoder.raw_decode(text, value_start)
+        yield key, position, value_start, value
+        cursor = _JSON_SPACE.match(text, end).end()
+        if text[cursor] == ",":
+            cursor = _JSON_SPACE.match(text, cursor + 1).end()
+
+
 _SAFE_VERSION = re.compile(r"[~=<>!^* \d][\w.>=<~,*!^+ -]{0,79}\Z")
 _FROM_IMAGE = re.compile(r'(?im)^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?(\S+)')
 _CONTAINER_TLS_PACKAGE = re.compile(
@@ -206,7 +233,7 @@ class DependencyScanner:
     def supports(path: Path) -> bool:
         name = path.name.casefold()
         return (
-            name in {"go.mod", "pyproject.toml", "pom.xml", "setup.py", "setup.cfg"}
+            name in {"go.mod", "pyproject.toml", "pom.xml", "setup.py", "setup.cfg", "package.json"}
             or (name.startswith("requirements") and name.endswith(".txt"))
             or name.startswith("dockerfile")
         )
@@ -224,6 +251,8 @@ class DependencyScanner:
                 data = self._setup_py(source)
             elif name == "setup.cfg":
                 data = self._setup_cfg(source)
+            elif name == "package.json":
+                data = self._package_json(source)
             elif name.startswith("requirements"):
                 data = self._requirements(source)
             else:
@@ -262,6 +291,31 @@ class DependencyScanner:
         for line, entry in enumerate(source.text.splitlines(), 1):
             if requirement := _python_requirement(entry):
                 yield *requirement, line, "python_dependency"
+
+    @staticmethod
+    def _package_json(source: Source):
+        def unique_object(members):
+            result = dict(members)
+            if len(result) != len(members):
+                raise ValueError("duplicate JSON member")
+            return result
+
+        decoder = json.JSONDecoder(object_pairs_hook=unique_object)
+        if not isinstance(decoder.decode(source.text.strip()), dict):
+            raise ValueError("package.json root must be an object")
+        sections = {"dependencies": "npm_dependency", "devDependencies": "npm_dev_dependency"}
+        for section, _, offset, declared in _json_members(source.text, 0, decoder):
+            if section not in sections:
+                continue
+            if not isinstance(declared, dict):
+                raise ValueError("package.json dependencies must be an object")
+            for package, position, _, constraint in _json_members(source.text, offset, decoder):
+                if package not in _NPM_LIBRARIES or not isinstance(constraint, str):
+                    continue
+                # URL/git/workspace aliases and unrecognized selectors are not versions.
+                value = constraint.strip()
+                version = value if len(value) <= 100 and _NPM_VERSION.fullmatch(value) else None
+                yield package, version, source.line_at(position), sections[section]
 
     @staticmethod
     def _setup_py(source: Source):

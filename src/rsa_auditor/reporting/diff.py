@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import date
+import re
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from ..auditor.waivers import WaiverAnnotation, WaiverSet, utc_today
+from ..cbom.cyclonedx import occurrence_finding_property
 from ..cbom.validator import validate_cbom
 from ..pqc import is_classical_audit_asset, is_classical_public_key, is_pqc_algorithm
-from .markdown_report import AuditDocument, _escape, safe_text
+from .markdown_report import AuditDocument, _escape, _waiver_text, safe_text
 
 DocumentKind = Literal["cbom", "audit"]
 _TIERS = ("P0", "P1", "P2", "P3")
 _PUBLIC_KEY_PRIMITIVES = {"pke", "key-agree", "signature", "kem"}
+_CBOM_FINDING_ID = re.compile(r"[0-9a-f]{16}")
 
 
 def _display(text: str) -> str:
@@ -52,6 +57,7 @@ class _Entry:
     priority: str | None = None
     action: str | None = None
     regression_eligible: bool = False
+    waiver: WaiverAnnotation | None = None
 
     def decision(self) -> dict[str, str | None]:
         return {"priority": self.priority, "action": self.action}
@@ -66,6 +72,8 @@ class _Entry:
             )
         else:
             row.update(self.decision())
+        if self.waiver is not None:
+            row["waiver"] = self.waiver.model_dump(mode="json")
         return row
 
 
@@ -81,8 +89,9 @@ def _document_kind(payload: object) -> DocumentKind:
     raise ValueError("expected a CycloneDX 1.6 CBOM or an audited_findings.json document")
 
 
-def _cbom_snapshot(payload: dict) -> _Snapshot:
+def _cbom_snapshot(payload: dict, waivers: WaiverSet | None, today: date) -> _Snapshot:
     snapshot: _Snapshot = {}
+    finding_ids: dict[_Identity, set[str]] = {}
     components = list(payload.get("components", []))
     if root_component := payload.get("metadata", {}).get("component"):
         components.append(root_component)
@@ -100,22 +109,41 @@ def _cbom_snapshot(payload: dict) -> _Snapshot:
         classical_public_key = classical and not pqc_or_hybrid and (
             is_classical_public_key(name) or algorithm_properties.get("primitive") in _PUBLIC_KEY_PRIMITIVES
         )
+        properties_by_name: dict[str, set[str]] = {}
+        if waivers is not None and waivers.by_id:
+            for prop in asset.get("properties", []):
+                value = prop.get("value")
+                if isinstance(value, str) and _CBOM_FINDING_ID.fullmatch(value):
+                    properties_by_name.setdefault(prop["name"], set()).add(value)
         occurrences = asset.get("evidence", {}).get("occurrences") or [{}]
         for evidence in occurrences:
             key = _Identity(
                 asset_type, name, evidence.get("location") or None, evidence.get("line"),
                 evidence.get("symbol") or None,
             )
+            if properties_by_name and key.location is not None and key.line is not None and key.symbol is not None:
+                name_key = occurrence_finding_property(key.location, key.line, key.symbol)
+                if ids := properties_by_name.get(name_key):
+                    finding_ids.setdefault(key, set()).update(ids)
             previous = snapshot.get(key, _Entry())
             snapshot[key] = _Entry(
                 classical=previous.classical or classical,
                 pqc_or_hybrid=previous.pqc_or_hybrid or pqc_or_hybrid,
                 regression_eligible=previous.regression_eligible or classical_public_key,
             )
+    if waivers is not None:
+        for identity, entry in snapshot.items():
+            ids = finding_ids.get(identity, set())
+            annotation = waivers.match(
+                finding_id=next(iter(ids)) if len(ids) == 1 else None,
+                file_path=identity.location, algorithm=identity.name, today=today,
+            )
+            if annotation is not None:
+                snapshot[identity] = replace(entry, waiver=annotation)
     return snapshot
 
 
-def _audit_snapshot(document: AuditDocument) -> _Snapshot:
+def _audit_snapshot(document: AuditDocument, waivers: WaiverSet | None, today: date) -> _Snapshot:
     snapshot: _Snapshot = {}
     for finding in document.findings:
         evidence = finding.evidence
@@ -123,9 +151,14 @@ def _audit_snapshot(document: AuditDocument) -> _Snapshot:
             raise ValueError("audit finding ends before its starting line")
         key = _Identity(evidence.asset_type, evidence.algorithm, evidence.file_path,
                         evidence.start_line, evidence.symbol_name)
+        annotation = waivers.match(
+            finding_id=finding.finding_id, file_path=evidence.file_path,
+            algorithm=evidence.algorithm, today=today,
+        ) if waivers is not None else None
         entry = _Entry(
             priority=finding.hndl_risk_tier,
             action=finding.recommended_action,
+            waiver=annotation,
             regression_eligible=(
                 finding.hndl_risk_tier in {"P0", "P1"}
                 and finding.is_production_code
@@ -139,16 +172,18 @@ def _audit_snapshot(document: AuditDocument) -> _Snapshot:
         if previous is not None:
             if previous.decision() != entry.decision():
                 raise ValueError("audit contains conflicting decisions for the same occurrence")
+            if previous.waiver != entry.waiver:
+                raise ValueError("audit contains conflicting waiver matches for the same occurrence")
             entry = replace(entry, regression_eligible=entry.regression_eligible or previous.regression_eligible)
         snapshot[key] = entry
     return snapshot
 
 
-def _snapshot(kind: DocumentKind, payload: object) -> _Snapshot:
+def _snapshot(kind: DocumentKind, payload: object, waivers: WaiverSet | None, today: date) -> _Snapshot:
     if kind == "cbom":
         if errors := validate_cbom(payload):
             raise ValueError("\n".join(errors))
-        return _cbom_snapshot(payload)
+        return _cbom_snapshot(payload, waivers, today)
     try:
         document = AuditDocument.model_validate(payload, strict=True)
     except ValidationError as error:
@@ -157,7 +192,7 @@ def _snapshot(kind: DocumentKind, payload: object) -> _Snapshot:
             for issue in error.errors(include_input=False)
         ]
         raise ValueError(f"invalid audit document at {', '.join(locations)}") from None
-    return _audit_snapshot(document)
+    return _audit_snapshot(document, waivers, today)
 
 
 def _counts(kind: DocumentKind, snapshot: _Snapshot) -> dict[str, int]:
@@ -179,14 +214,17 @@ def _counts(kind: DocumentKind, snapshot: _Snapshot) -> dict[str, int]:
     }
 
 
-def compare_documents(baseline: object, current: object) -> dict[str, Any]:
-    """Validate both inputs and return a diff with disjoint audit change buckets."""
+def compare_documents(
+    baseline: object, current: object, *, waivers: WaiverSet | None = None, today: date | None = None,
+) -> dict[str, Any]:
+    """Compare evidence; only an explicit waiver policy can change the current gate."""
+    as_of = today if today is not None else utc_today()
     snapshots: list[_Snapshot] = []
     kinds: list[DocumentKind] = []
     for label, payload in (("baseline", baseline), ("current", current)):
         try:
             kind = _document_kind(payload)
-            snapshots.append(_snapshot(kind, payload))
+            snapshots.append(_snapshot(kind, payload, waivers, as_of))
             kinds.append(kind)
         except ValueError as error:
             raise ValueError(f"{label}: {error}") from None
@@ -208,19 +246,26 @@ def compare_documents(baseline: object, current: object) -> dict[str, Any]:
         "changed": [],
         "regressions": [],
     }
+    active = sum(entry.waiver is not None and entry.waiver.active for entry in after.values())
+    expired = sum(entry.waiver is not None and not entry.waiver.active for entry in after.values())
+    if active or expired:
+        result["waivers"] = {"active": active, "expired": expired}
+    if expired:
+        result["warnings"] = [f"{expired} 条当前资产的豁免已过期，需重新评审。"]
     for key in sorted(before.keys() | after.keys(), key=_Identity.sort_key):
         previous, entry = before.get(key), after.get(key)
         if previous is None:
             row = entry.as_dict(key, kind)
             result["added"].append(row)
-            if entry.regression_eligible:
+            if entry.regression_eligible and not (entry.waiver is not None and entry.waiver.active):
                 result["regressions"].append(row)
         elif entry is None:
             result["resolved"].append(previous.as_dict(key, kind))
         elif kind == "audit" and previous.decision() != entry.decision():
-            result["changed"].append({
-                **key.as_dict(), "before": previous.decision(), "after": entry.decision(),
-            })
+            row = {**key.as_dict(), "before": previous.decision(), "after": entry.decision()}
+            if entry.waiver is not None:
+                row["waiver"] = entry.waiver.model_dump(mode="json")
+            result["changed"].append(row)
         else:
             result["persisting"].append(entry.as_dict(key, kind))
     return result
@@ -253,8 +298,12 @@ def render_diff_markdown(result: dict[str, Any]) -> str:
     lines = [
         "# 密码学资产变化报告", "",
         f"文件类型：{'CycloneDX 1.6 CBOM' if kind == 'cbom' else '审查发现'}", "",
-        "| 指标 | 基线 | 当前 | 净变化 |", "| --- | ---: | ---: | ---: |",
     ]
+    if counts := result.get("waivers"):
+        lines.extend([f"当前资产豁免：有效 {counts['active']} 条 / 已过期 {counts['expired']} 条", ""])
+    for warning in result.get("warnings", []):
+        lines.extend([f"> **警告：{_escape(warning)}**", ""])
+    lines.extend(["| 指标 | 基线 | 当前 | 净变化 |", "| --- | ---: | ---: | ---: |"])
     lines.extend(
         f"| {_COUNT_LABELS.get(name, name)} | {count} | {summary['current'][name]} "
         f"| {summary['delta'][name]:+d} |"
@@ -283,4 +332,6 @@ def render_diff_markdown(result: dict[str, Any]) -> str:
                 lines.append(f"- {identity} · {row['priority']} / {row['action']}")
             else:
                 lines.append(f"- {identity}")
+            if annotation := row.get("waiver"):
+                lines.append(f"  - 豁免：{_waiver_text(WaiverAnnotation.model_validate(annotation))}")
     return "\n".join(lines) + "\n"

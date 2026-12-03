@@ -16,9 +16,9 @@ flowchart TD
     B --> C["Local redaction"]
     C --> D["Local audit rules"]
     C -.-> E["Optional OpenAI and DeepSeek review (--llm)"]
-    D --> F["CBOM, findings, and audit report"]
+    D --> F["CBOM, findings, reports, and optional SARIF"]
     E --> F
-    F --> G["Snapshot diff and CI gates"]
+    F --> G["Snapshot diff, waiver policy, and CI gates"]
 ```
 
 ## 30-second quickstart
@@ -49,13 +49,15 @@ The bundled fixtures produce the following output.
 
 ```text
 Mode           Files scanned  CBOM assets  Findings
-Deterministic  9              8            13
+Deterministic  12             9            22
 CycloneDX 1.6 CBOM is valid.
 ```
 
 ## What it scans
 
 - **Source and configuration.** Python uses the standard-library AST. Go, Java, C, and C++ use Tree-sitter when installed and fall back to local rules. Supported inputs include Nginx, Envoy and Kubernetes YAML, Dockerfiles, dependency declarations (`go.mod`, `pyproject.toml`, `requirements*.txt`, `setup.cfg`, static literals in `setup.py`, and `pom.xml`), and X.509 files (`.pem`, `.crt`, `.cer`, and `.der`). The scanner records where `.key` files exist without reading their contents. Semgrep can run with the bundled local rules.
+- **JavaScript and TypeScript.** Scan Node crypto calls, RSA and ECDSA JWT algorithms, and Web3 signing with secp256k1. The scanner uses Tree-sitter when installed and a local lexer otherwise. Dependency constraints come from `dependencies` and `devDependencies` in `package.json`.
+- **Go key purpose.** Recognized X.509 and TLS identity calls can support a signature classification for RSA and ECDSA key generation within the same file or package. Conflicting usage or a lack of evidence keeps the existing key-generation hint.
 - **CycloneDX 1.6.** `cbom.json` uses `cryptographic-asset` components and validates offline against the bundled BOM, SPDX, and JSF 0.82 schemas. Classical public-key algorithms carry `nistQuantumSecurityLevel: 0`.
 - **Classical risks and PQC.** Findings separate key exchange and harvest-now-decrypt-later (HNDL) risks from signature size and compatibility checks. Go or Nginx TLS curve pinning yields `RemovePinning`. Wallet or external-protocol use of `secp256k1` yields `ProtocolLockedManualReview`. The scanner also detects standardized PQC and hybrid usage, including Python `ML-KEM` with `X25519`, Go `crypto/mlkem`, Java JCA `ML-KEM`/`ML-DSA`/`SLH-DSA`, and OpenSSL 3.5 EVP calls. The report groups findings into classical assets to review, PQC/hybrid assets, and ignored test findings.
 - **Offline by default.** Optional `--llm` review sends locally redacted evidence to OpenAI Responses, DeepSeek, or another OpenAI-compatible Chat Completions endpoint. Redaction screens PEM private-key blocks, tokens, 64-digit hex keys, and connection credentials. Audits can fall back to local rules.
@@ -112,7 +114,7 @@ Use Python 3.11 or later on Windows or Linux. To enable the optional Tree-sitter
 ```sh
 python -m pip install -e .
 python -m pip install -e ".[parsers]"
-rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm
+rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm --sarif
 rsa-auditor validate-cbom ./audit-output/cbom.json
 rsa-auditor report ./audit-output/audited_findings.json --output ./audit-output/review.md
 ```
@@ -124,8 +126,13 @@ Put the output directory outside the repository being scanned. The default remai
 | `cbom.json` | CycloneDX 1.6 inventory validated offline against the bundled official schemas |
 | `audited_findings.json` | Structured findings, source locations, risk rationale, migration recommendations, and verified references |
 | `audit_report.md` | Review summary, prioritized findings, scan coverage, and follow-up checks |
+| `results.sarif` | SARIF 2.1.0 results when requested with `--sarif` |
 
 Certificate and configuration findings come from static evidence. Have the deployment owner confirm deployed versions, certificate chain trust, and TLS negotiation. Review TLS key establishment and application signatures separately. Migration recommendations are for human review.
+
+### SARIF export
+
+`--sarif` writes repository-relative locations and line ranges to `results.sarif`. P0 and P1 are errors, P2 is a warning, and P3 is a note. Add `--sarif-include-suppressed` to include ignored tests, mocks, and false positives as suppressed notes. Active waivers appear as external suppressions with a generic justification.
 
 ### Compare two scans
 
@@ -138,13 +145,36 @@ Use two snapshots of the same type. The CBOM diff validates against CycloneDX 1.
 
 With `--fail-on-regression`, the audit gate flags newly added P0 or P1 production classical risks, excluding tests and false positives. The CBOM gate flags new classical public-key assets or locations with NIST quantum security level 0. Both gates finish writing the reports before returning `2`.
 
+### Time-limited waivers
+
+Pass a reviewed YAML file to `scan --waivers` or `diff --waivers`. Each entry uses an exact `finding_id` from `audited_findings.json` or an exact POSIX `file_path` and `algorithm` pair relative to the scan root.
+
+```yaml
+waivers:
+  - file_path: go_service/tls_server.go
+    algorithm: ECDH-P256
+    reason: The TLS upgrade is scheduled for the next maintenance window.
+    owner: Platform Security
+    expires: 2027-06-30
+```
+
+```sh
+rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm --sarif \
+  --waivers ./.rsa-auditor-waivers.yaml --fail-on P1
+rsa-auditor diff ./baseline/audited_findings.json ./audit-output/audited_findings.json \
+  --waivers ./.rsa-auditor-waivers.yaml --fail-on-regression
+```
+
+A waiver stays active through its expiration date in UTC. The asset stays in the CBOM and the finding retains its priority in the report, which records the owner, reason and expiry. Active waivers skip the configured gate. Expired waivers trigger a warning and the usual gate rules apply. The diff gate uses the explicitly supplied policy. CBOM snapshots generated by V0.4.0 support finding-ID waivers. For older CBOM snapshots use the path and algorithm pair.
+
 ## CI checks
 
-The [GitHub Actions workflow](.github/workflows/cbom-audit.yml) runs three jobs:
+The [GitHub Actions workflow](.github/workflows/cbom-audit.yml) defines these jobs.
 
 - `test` runs the full suite on Windows and Ubuntu with Python 3.11 and 3.12.
-- `package` builds and checks the wheel and source distribution. It installs the wheel in a clean environment and exercises offline scan, schema validation, report, and diff.
-- `cbom-audit` scans the repository offline, validates the CBOM, and gates P0 findings. When `.github/cbom-baseline/audited_findings.json` exists, the job also checks for regressions. Review the reports in the run’s artifacts.
+- `package` builds and checks the wheel and source distribution. It exercises offline scan, SARIF export, schema validation, report and diff from an installed wheel.
+- `cbom-audit` scans the repository offline, validates the CBOM, and gates P0 findings. When `.github/cbom-baseline/audited_findings.json` exists, the job also checks for regressions. The job saves the reports and SARIF as workflow artifacts.
+- `sarif-upload` runs when you manually dispatch the workflow with `upload_sarif` enabled. This job alone receives `security-events: write` and uploads `results.sarif` to GitHub Code Scanning. [GitHub SARIF upload documentation](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file)
 
 | Exit code | Meaning |
 | --- | --- |

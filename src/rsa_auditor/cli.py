@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.table import Table
 
 from .auditor.gpt_auditor import audit_findings
+from .auditor.waivers import apply_waivers, is_waived, read_waivers
 from .cbom.cyclonedx import build_cbom
 from .cbom.validator import validate_cbom as validate_bom
 from .config import Settings
@@ -23,6 +24,7 @@ from .reporting.markdown_report import (
     render_markdown,
     safe_text,
 )
+from .reporting.sarif import build_sarif
 from .scanners.orchestrator import scan_repository
 
 
@@ -90,7 +92,7 @@ def _same_destination(left: Path, right: Path) -> bool:
         return False
 
 
-def _check_diff_destinations(inputs: tuple[Path, Path], destinations: tuple[Path, ...]) -> None:
+def _check_diff_destinations(inputs: tuple[Path, ...], destinations: tuple[Path, ...]) -> None:
     used = list(inputs)
     for destination in destinations:
         if any(_same_destination(destination, previous) for previous in used):
@@ -119,9 +121,16 @@ def scan(
     llm: Annotated[bool, typer.Option("--llm", help="Explicitly enable model review.")] = False,
     fail_on: Annotated[FailThreshold | None, typer.Option(help="Risk threshold.")] = None,
     exclude: Annotated[list[str] | None, typer.Option(help="Exclude a relative glob; repeatable.")] = None,
+    sarif: Annotated[bool, typer.Option(help="Write results.sarif for SARIF 2.1.0 consumers.")] = False,
+    sarif_include_suppressed: Annotated[
+        bool, typer.Option(help="Include suppressed test and ignored findings in SARIF."),
+    ] = False,
+    waivers: Annotated[Path | None, typer.Option(help="Local YAML waiver policy.")] = None,
 ) -> None:
     if no_llm and llm:
         _fail("--no-llm and --llm are mutually exclusive")
+    if sarif_include_suppressed and not sarif:
+        _fail("--sarif-include-suppressed requires --sarif")
     try:
         root = target_path.resolve(strict=True)
         output = output_dir.resolve()
@@ -129,8 +138,20 @@ def scan(
             _fail("the scan target must be a directory")
         if output.is_relative_to(root):
             _fail("the output directory must be outside the scan target")
+        skip_files: tuple[str, ...] = ()
+        waiver_set = None
+        if waivers is not None:
+            waiver_file = waivers.resolve(strict=True)
+            report_names = ["cbom.json", "audited_findings.json", "audit_report.md"]
+            if sarif:
+                report_names.append("results.sarif")
+            if any(_same_destination(waiver_file, output / name) for name in report_names):
+                _fail("the waiver file must be separate from scan outputs")
+            waiver_set = read_waivers(waiver_file)
+            if waiver_file.is_relative_to(root):
+                skip_files = (waiver_file.relative_to(root).as_posix(),)
         # Pass the spelling of the original target so the scanner can reject a linked root.
-        raw, summary = scan_repository(target_path.absolute(), exclude=tuple(exclude or ()))
+        raw, summary = scan_repository(target_path.absolute(), exclude=tuple(exclude or ()), skip_files=skip_files)
         bom = build_cbom(raw, target_name=summary.target_name)
         _reject_cbom_errors(bom)
         cache = _cache_location(output) if llm else None
@@ -142,18 +163,23 @@ def scan(
                 err=True,
             )
         result = audit_findings(raw, settings, use_llm=llm, cache_dir=cache)
-        for warning in result.warnings:
-            typer.echo(safe_text(warning), err=True)
         document = build_audit_document(
             raw, result.findings, summary, mode=result.mode,
             cbom_component_count=len(bom["components"]), redacted_count=result.redacted_count,
             warnings=result.warnings,
         )
+        if waiver_set is not None:
+            document = apply_waivers(document, waiver_set)
+        for warning in document.warnings:
+            typer.echo(safe_text(warning), err=True)
         rendered = render_markdown(document)
+        sarif_data = build_sarif(document, include_suppressed=sarif_include_suppressed) if sarif else None
         output.mkdir(parents=True, exist_ok=True)
         _atomic_write(output / "cbom.json", json.dumps(bom, ensure_ascii=False, indent=2) + "\n")
         _atomic_write(output / "audited_findings.json", document.model_dump_json(indent=2) + "\n")
         _atomic_write(output / "audit_report.md", rendered)
+        if sarif_data is not None:
+            _atomic_write(output / "results.sarif", json.dumps(sarif_data, ensure_ascii=False, indent=2) + "\n")
     except ValidationError:
         _fail("scan or audit data failed internal validation")
     except (OSError, ValueError, RuntimeError) as error:
@@ -170,6 +196,7 @@ def scan(
             item.hndl_risk_tier in failing_tiers
             and not item.is_false_positive
             and item.recommended_action != "IgnoreTestOrMock"
+            and not is_waived(item)
             for item in document.findings
         ):
             raise typer.Exit(2)
@@ -215,6 +242,7 @@ def diff(
     output: Annotated[Path | None, typer.Option(help="Markdown destination; otherwise prints to stdout.")] = None,
     json_output: Annotated[Path | None, typer.Option(help="Optional JSON diff destination.")] = None,
     fail_on_regression: Annotated[bool, typer.Option(help="Return 2 on a new regression.")] = False,
+    waivers: Annotated[Path | None, typer.Option(help="Local YAML waiver policy.")] = None,
 ) -> None:
     """Compare two snapshots without scanning source files or contacting a model."""
     try:
@@ -222,8 +250,11 @@ def diff(
         markdown = output.absolute() if output is not None else None
         machine = json_output.absolute() if json_output is not None else None
         destinations = tuple(path for path in (markdown, machine) if path is not None)
-        _check_diff_destinations((baseline, current), destinations)
-        result = compare_documents(_read_diff_json(baseline), _read_diff_json(current))
+        waiver_file = waivers.resolve(strict=True) if waivers is not None else None
+        inputs = (baseline, current) if waiver_file is None else (baseline, current, waiver_file)
+        _check_diff_destinations(inputs, destinations)
+        waiver_set = read_waivers(waiver_file) if waiver_file is not None else None
+        result = compare_documents(_read_diff_json(baseline), _read_diff_json(current), waivers=waiver_set)
         rendered = render_diff_markdown(result)
         for destination in destinations:
             destination.parent.mkdir(parents=True, exist_ok=True)

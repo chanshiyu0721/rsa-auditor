@@ -112,12 +112,13 @@ def code_only(text: str) -> str:
     return _QUOTED.sub(lambda match: _blank(match[0]), text)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def _tree_parser(language_name: str):
     try:
         tree_sitter = import_module("tree_sitter")
         grammar = import_module(f"tree_sitter_{language_name}")
-        return tree_sitter.Parser(tree_sitter.Language(grammar.language()))
+        language_loader = grammar.language_typescript if language_name == "typescript" else grammar.language
+        return tree_sitter.Parser(tree_sitter.Language(language_loader()))
     except (ImportError, AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return None
 
@@ -148,7 +149,8 @@ class CLikeSource:
         if self.tree is not None:
             node = self._node(offset)
             scope_types = {
-                "function_declaration", "function_definition", "method_definition",
+                "function_declaration", "function_definition", "function_expression",
+                "arrow_function", "generator_function_declaration", "method_definition",
                 "method_declaration", "constructor_declaration", "class_declaration",
                 "composite_literal", "struct_specifier",
             }

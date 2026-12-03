@@ -16,9 +16,9 @@ flowchart TD
     B --> C["本地脱敏"]
     C --> D["本地规则引擎"]
     C -.-> E["可选 OpenAI 与 DeepSeek 审计（--llm）"]
-    D --> F["CBOM、审查发现与审计报告"]
+    D --> F["CBOM、报告与可选 SARIF"]
     E --> F
-    F --> G["快照对比（diff）与 CI 门禁"]
+    F --> G["快照对比、豁免策略与 CI 门禁"]
 ```
 
 ## 30 秒 Quickstart（无需额外依赖）
@@ -49,13 +49,15 @@ rsa-auditor validate-cbom (Join-Path $out 'cbom.json')
 
 ```text
 Mode           Files scanned  CBOM assets  Findings
-Deterministic  9              8            13
+Deterministic  12             9            22
 CycloneDX 1.6 CBOM is valid.
 ```
 
 ## 核心能力与定位
 
 - **多模态确定性发现**：Python（标准库 `ast`）、Go / Java / C / C++（Tree-sitter 优先，缺失时自动回退至本地规则）、网关与容器配置（Nginx、Envoy/K8s YAML、Dockerfile）、依赖声明（`go.mod`、`pyproject.toml`、`requirements*.txt`、`setup.cfg`、`setup.py` 静态字面量、`pom.xml`），以及本地 X.509 证书链（`.pem`/`.crt`/`.cer`/`.der`）。私钥文件（`.key`）仅记录存在位置，绝不读取内容。可选集成随包规则的 `semgrep`。
+- **JavaScript 与 TypeScript**。识别 Node.js 密码学原语、JWT 中的 RSA 与 ECDSA 算法，以及 Web3 的 secp256k1 签名。优先使用 Tree-sitter，可回退到本地词法分析。从 `package.json` 的 `dependencies` 和 `devDependencies` 提取版本声明。
+- **Go 密钥用途**。同文件或同包内的 X.509 与 TLS 身份证据可用于判断 RSA、ECDSA 密钥是否用于签名。证据不足或存在冲突时保留通用密钥生成标记。
 - **标准化 CBOM 与离线校验**：输出符合 CycloneDX 1.6 `cryptographic-asset` 规范的 `cbom.json`，随包分发官方 JSON Schema（`bom-1.6` / `spdx` / `jsf-0.82`）并完全离线校验，经典公钥算法统一标注 `nistQuantumSecurityLevel: 0`。
 - **经典风险与正向 PQC 双识别**：
   - 区分 **密钥交换（防 HNDL）** 与 **数字签名（尺寸/兼容评估）**，识别 Go/Nginx 硬编码曲线锁定（`RemovePinning`），并将 `secp256k1` 钱包/外部协议强制路由至 `ProtocolLockedManualReview`。
@@ -119,7 +121,7 @@ python -m pip install -e ".[parsers]"
 ## 运行
 
 ```sh
-rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm
+rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm --sarif
 rsa-auditor validate-cbom ./audit-output/cbom.json
 rsa-auditor report ./audit-output/audited_findings.json --output ./audit-output/review.md
 ```
@@ -131,8 +133,13 @@ rsa-auditor report ./audit-output/audited_findings.json --output ./audit-output/
 | `cbom.json` | 通过随包官方 Schema 离线验证的 CycloneDX 1.6 密码学资产清单 |
 | `audited_findings.json` | 结构化审计结论、来源位置、风险依据、迁移建议和经核验的资料引用 |
 | `audit_report.md` | 审查摘要、按优先级排列的发现、解析覆盖和后续人工核对项 |
+| `results.sarif` | 启用 `--sarif` 时导出的 SARIF 2.1.0 结果 |
 
 证书与配置是静态证据，部署版本、证书链信任和握手状态需要部署方确认。TLS 密钥建立与应用签名分别评估。报告中的建议用于人工审查，扫描目标保持只读。
+
+### 导出 SARIF
+
+`--sarif` 输出仓库相对路径和发现的起始、结束行。P0 与 P1 对应 `error`，P2 对应 `warning`，P3 对应 `note`。使用 `--sarif-include-suppressed` 可以保留被忽略的测试、Mock 和误报，标为抑制的 `note`。有效豁免使用通用说明标记为外部抑制。
 
 ### 比较两次扫描
 
@@ -145,13 +152,36 @@ rsa-auditor diff ./baseline/audited_findings.json ./current/audited_findings.jso
 
 默认比较成功时退出码为 `0`。启用 `--fail-on-regression` 后，新增 P0 或 P1 生产经典风险（排除测试与误报），或在 CBOM 中新增 NIST 量子安全等级为 0 的经典公钥资产或位置，会在写出报告后返回 `2`。输入类型不一致、校验或写入失败返回 `1`。
 
+### 带到期时间的豁免
+
+`scan` 和 `diff` 可通过 `--waivers` 读取已评审的 YAML。每条使用 `audited_findings.json` 中的 `finding_id`，或扫描根目录下的 POSIX 相对路径 `file_path` 和 `algorithm` 精确匹配。
+
+```yaml
+waivers:
+  - file_path: go_service/tls_server.go
+    algorithm: ECDH-P256
+    reason: TLS 升级已安排在下一维护窗口。
+    owner: Platform Security
+    expires: 2027-06-30
+```
+
+```sh
+rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm --sarif \
+  --waivers ./.rsa-auditor-waivers.yaml --fail-on P1
+rsa-auditor diff ./baseline/audited_findings.json ./audit-output/audited_findings.json \
+  --waivers ./.rsa-auditor-waivers.yaml --fail-on-regression
+```
+
+豁免在 UTC 到期日当天仍有效。资产继续列入 CBOM，报告保留原有优先级，并记录负责人、原因和到期日。有效豁免跳过门禁；过期后提示重新评审，并按常规规则参与门禁。`diff` 使用显式传入的策略文件。V0.4.0 生成的 CBOM 支持按发现 ID 豁免，旧 CBOM 可按路径和算法匹配。
+
 ## CI/CD 门禁集成
 
-[GitHub Actions 工作流](.github/workflows/cbom-audit.yml) 包含三项作业。
+[GitHub Actions 工作流](.github/workflows/cbom-audit.yml) 定义了以下作业。
 
 - `test` 在 Windows 和 Ubuntu 分别使用 Python 3.11 和 3.12 运行完整测试。
-- `package` 构建并检查 wheel 与源码包，从独立环境安装 wheel，验证离线扫描、Schema 校验、报告和 diff。
-- `cbom-audit` 离线扫描当前仓库，校验 CBOM，并在发现 P0 时阻断。若仓库包含 `.github/cbom-baseline/audited_findings.json`，还会启用基线回退检查。审计产物可从本次 CI 运行下载。
+- `package` 构建并检查 wheel 与源码包，从独立环境安装 wheel，验证离线扫描、SARIF 导出、Schema 校验、报告和 diff。
+- `cbom-audit` 离线扫描当前仓库，校验 CBOM，并在发现 P0 时阻断。若仓库包含 `.github/cbom-baseline/audited_findings.json`，还会启用基线回退检查。可以从 CI 产物下载报告和 SARIF。
+- `sarif-upload` 在手动运行工作流并启用 `upload_sarif` 时执行。只有该作业取得 `security-events: write`，用于把 `results.sarif` 上传到 GitHub Code Scanning。[GitHub SARIF 上传说明](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file)
 
 | 退出码 | 含义 |
 | --- | --- |
