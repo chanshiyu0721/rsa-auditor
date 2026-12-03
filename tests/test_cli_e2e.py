@@ -231,3 +231,80 @@ def test_diff_outputs_refuse_input_aliases_and_output_hardlinks(tmp_path):
 
     assert baseline.read_bytes() == current.read_bytes() == input_hardlink.read_bytes() == sample_bytes
     assert output_markdown.read_bytes() == output_json.read_bytes() == wanted
+
+
+def test_scan_report_rerender_preserves_raw_version_constraints(scan_target, tmp_path):
+    (scan_target / "requirements-constraints.txt").write_text(
+        "cryptography>=3.3\ncoincurve>=21.0.0\n", encoding="utf-8",
+    )
+    output = tmp_path / "reports"
+    scan = runner.invoke(app, ["scan", str(scan_target), "--output-dir", str(output), "--no-llm"])
+    assert scan.exit_code == 0, scan.output
+
+    markdown = output / "audit_report.md"
+    source = markdown.read_text(encoding="utf-8")
+    assert "| cryptography | >=3.3 |" in source
+    assert "| coincurve | >=21.0.0 |" in source
+    assert "&gt;=3.3" not in source
+    assert "&gt;=21.0.0" not in source
+
+    rerendered = tmp_path / "rerendered.md"
+    report = runner.invoke(app, [
+        "report", str(output / "audited_findings.json"), "--output", str(rerendered),
+    ])
+    assert report.exit_code == 0, report.output
+    assert markdown.read_bytes() == rerendered.read_bytes()
+
+
+def test_report_rerender_defangs_markup_and_keeps_only_packaged_citations(scan_target, tmp_path):
+    from markdown_it import MarkdownIt
+
+    output = tmp_path / "reports"
+    scan = runner.invoke(app, ["scan", str(scan_target), "--output-dir", str(output), "--no-llm"])
+    assert scan.exit_code == 0, scan.output
+
+    payload = json.loads((output / "audited_findings.json").read_text(encoding="utf-8"))
+    allowed_links = {ref["url"] for item in payload["findings"] for ref in item["references"]}
+    assert "https://csrc.nist.gov/pubs/ir/8547/final" in allowed_links
+    finding = next(item for item in payload["findings"] if item["references"])
+    official = finding["references"][0]
+
+    punctuation = (
+        '>=3.3 | <<img src=x onerror=alert(1)>> &lt;script&gt; &gt;=4.4 '
+        '[forged](https://audit-forged.invalid) `pretend-code` '
+        'www.audit-forged.invalid reader@audit-forged.invalid \u202e \x1b[7m\n'
+        '## injected heading'
+    )
+    payload["summary"]["dependencies"][0]["version"] = punctuation
+    finding["evidence"]["library_version"] = punctuation
+    finding["evidence"]["file_path"] = "local/[file](javascript:alert(1))|name.py"
+    finding["evidence"]["symbol_name"] = "call_`symbol`"
+    finding["references"].extend([
+        official | {"title": "Forged provider label"},
+        official | {"url": "https://audit-forged.invalid/source"},
+        official | {"url": "https://csrc.nist.gov/pubs/ir/8547/final?forged=1"},
+        official | {"url": "javascript:alert(1)"},
+    ])
+
+    imported = tmp_path / "reviewed-input.json"
+    imported.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    markdown = tmp_path / "review.md"
+    report = runner.invoke(app, ["report", str(imported), "--output", str(markdown)])
+    assert report.exit_code == 0, report.output
+
+    source = markdown.read_text(encoding="utf-8")
+    assert source.count(">=3.3") == 2
+    assert "&amp;lt;script&amp;gt;" in source and "&amp;gt;=4.4" in source
+    assert "\u202e" not in source and "\x1b" not in source
+    assert "Forged provider label" not in source
+    assert "forged=1" not in source
+    assert "https://audit-forged.invalid" not in source
+
+    rendered = MarkdownIt("commonmark", {"html": True}).enable("table").render(source)
+    assert '<img ' not in rendered and '<script>' not in rendered
+    assert '<h2>injected heading</h2>' not in rendered
+    assert '<code>pretend-code</code>' not in rendered and '<code>symbol</code>' not in rendered
+    assert "https[:]//audit-forged.invalid" in rendered
+    assert "www[.]audit-forged.invalid" in rendered
+    assert "reader[@]audit-forged.invalid" in rendered
+    assert set(re.findall(r'href="([^"]+)"', rendered)) == allowed_links

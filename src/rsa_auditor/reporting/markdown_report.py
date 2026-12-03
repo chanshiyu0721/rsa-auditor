@@ -1,14 +1,22 @@
 """Build a sanitized, portable audit document and its Markdown representation."""
 
 from collections import Counter
+import re
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..auditor.knowledge import _sources
 from ..auditor.schemas import AuditedFinding, AuditMode
 from ..models import Confidence, LineNumber, RawFinding, ScanSummary
 from ..pqc import is_classical_audit_asset, is_pqc_algorithm
 from ..security.redactor import redact_text
+
+
+_DISPLAY_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_BARE_URI = re.compile(r"\b(https?|ftp)://", re.IGNORECASE)
+_BARE_WWW = re.compile(r"\b(www)\.", re.IGNORECASE)
+_BARE_EMAIL = re.compile(r"(?<=[\w.+%-])@(?=[\w-]+\.)")
 
 
 def safe_text(value: str) -> str:
@@ -100,11 +108,20 @@ def build_audit_document(
 
 
 def _escape(text: object) -> str:
-    value = " ".join(safe_text(str(text)).split())
+    value = " ".join(safe_text(_DISPLAY_CONTROL.sub("", str(text))).split())
+    # GFM can make a clickable link from plain text even when brackets are escaped.
+    value = _BARE_URI.sub(r"\1[:]//", value)
+    value = _BARE_WWW.sub(r"\1[.]", value)
+    value = _BARE_EMAIL.sub("[@]", value)
     value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     for char in "\\`*_{}[]!#|~":
         value = value.replace(char, "\\" + char)
     return value
+
+
+def _escape_version(text: str) -> str:
+    """Preserve >= in inline version fields. HTML and other Markdown stay escaped."""
+    return _escape(text).replace("&gt;=", ">=")
 
 
 def _reference_url(url: str) -> str:
@@ -167,10 +184,11 @@ def render_markdown(document: AuditDocument) -> str:
         for dep in summary.dependencies:
             lines.append(
                 f"| {_escape(dep.file_path)}:{dep.start_line} | {_escape(dep.library)} "
-                f"| {_escape(dep.version or '未知')} | {_escape(dep.definition)} |"
+                f"| {_escape_version(dep.version or '未知')} | {_escape(dep.definition)} |"
             )
 
     lines.extend(["", "## 发现与人工迁移评估", ""])
+    known_references = {(item["title"], item["url"], item["source_version"]) for item in _sources()}
     ordered = sorted(document.findings, key=lambda item: (
         item.hndl_risk_tier, item.evidence.file_path, item.evidence.start_line, item.finding_id,
     ))
@@ -187,12 +205,15 @@ def render_markdown(document: AuditDocument) -> str:
             f"- 用途：{_escape(item.crypto_role)}；协议边界：{_escape(item.protocol_boundary)}"
             f"；置信度：{_escape(evidence.confidence)}",
             f"- 库或运行时：{_escape(evidence.library or '未知')}"
-            f"；声明版本：{_escape(evidence.library_version or '未知，待人工核查')}",
+            f"；声明版本：{_escape_version(evidence.library_version or '未知，待人工核查')}",
             f"- 审查建议：{_escape(item.recommended_action)}",
             f"- 风险依据：{_escape(item.rationale)}",
             f"- 人工核对：{_escape(item.migration_notes)}",
         ])
         for reference in item.references:
+            # Audited JSON supplied to report may have been edited since the scan.
+            if (reference.title, reference.url, reference.source_version) not in known_references:
+                continue
             link = _reference_url(reference.url)
             if link:
                 title = _escape(reference.title)

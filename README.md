@@ -1,34 +1,82 @@
 # rsa-auditor
+
 [![CBOM & PQC Audit](https://github.com/chanshiyu0721/rsa-auditor/actions/workflows/cbom-audit.yml/badge.svg?branch=main)](https://github.com/chanshiyu0721/rsa-auditor/actions/workflows/cbom-audit.yml)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-只读密码学清单（CBOM）自动化扫描与后量子密码（PQC）迁移评估工具。面向多语言代码库、网关配置、依赖清单与本地 X.509 证书执行**零修改静态审计**，输出通过官方 Schema 校验的 **CycloneDX 1.6 CBOM**、HNDL 风险分层结论、双快照对比报告及人工迁移核对清单。
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](pyproject.toml)
 
-## 核心能力与定位
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-- **多模态确定性发现**：Python（标准库 `ast`）、Go / Java / C / C++（Tree-sitter 优先，缺失时自动回退至本地规则）、网关与容器配置（Nginx、Envoy/K8s YAML、Dockerfile）、依赖声明（`go.mod`、`pyproject.toml`、`requirements*.txt`、`setup.cfg`、`setup.py` 静态字面量、`pom.xml`），以及本地 X.509 证书链（`.pem`/`.crt`/`.cer`/`.der`）。私钥文件（`.key`）仅记录存在位置，绝不读取内容。可选集成随包规则的 `semgrep`。
-- **标准化 CBOM 与离线校验**：输出符合 CycloneDX 1.6 `cryptographic-asset` 规范的 `cbom.json`，随包分发官方 JSON Schema（`bom-1.6` / `spdx` / `jsf-0.82`）并完全离线校验，经典公钥算法统一标注 `nistQuantumSecurityLevel: 0`。
-- **经典风险与正向 PQC 双识别**：
-  - 区分 **密钥交换（防 HNDL）** 与 **数字签名（尺寸/兼容评估）**，识别 Go/Nginx 硬编码曲线锁定（`RemovePinning`），并将 `secp256k1` 钱包/外部协议强制路由至 `ProtocolLockedManualReview`。
-  - 识别标准化 PQC 与混合组调用（如 Python `ML-KEM` + `X25519` 联合识别为 `X25519MLKEM768`、Go `crypto/mlkem`、Java JCA `ML-KEM`/`ML-DSA`/`SLH-DSA`、OpenSSL 3.5 EVP 接口），报告摘要给出“经典待评估 / 已采用 PQC 或混合 / 测试忽略”资产分布。
-- **默认离线 + 脱敏后可选 LLM 审计**：默认及 `--no-llm` 完全离线执行本地规则。显式启用 `--llm` 时，先经过 `security/redactor.py` 强制清除 PEM 私钥块、API Token、64 位十六进制密钥与连接串凭据，再调用 OpenAI Responses API 或 DeepSeek / OpenAI-compatible Chat Completions 接口，失败时自动降级本地规则。
-- **双快照进度对比与 CI 门禁**：提供 `rsa-auditor diff` 对比两次扫描的资产净变化与优先级迁移进度，支持 `--fail-on` 与 `--fail-on-regression` 阻断新增量子脆弱硬编码。
+rsa-auditor inventories cryptography and helps teams plan a post-quantum cryptography (PQC) migration. It scans source code, gateway configuration, dependency manifests, and local X.509 certificates. It leaves scanned files untouched and produces a validated **CycloneDX 1.6 CBOM**, prioritized findings, snapshot diffs, and migration checks for reviewers.
 
-## 多语言真实开源仓实测（V0.3）
+## How it works
 
-以下数据均在隔离临时目录执行 `rsa-auditor scan <repo> --output-dir <out> --no-llm` 实测得到，全仓 `git status` 与文件 SHA-256 摘要扫描前后零改动，且 `cbom.json` 全部通过 `rsa-auditor validate-cbom` 校验：
+```mermaid
+flowchart TD
+    A["Local source code, configuration, and certificates"] --> B["Deterministic scans and offline CycloneDX 1.6 validation"]
+    B --> C["Local redaction"]
+    C --> D["Local audit rules"]
+    C -.-> E["Optional OpenAI and DeepSeek review (--llm)"]
+    D --> F["CBOM, findings, and audit report"]
+    E --> F
+    F --> G["Snapshot diff and CI gates"]
+```
 
-| 演练仓库（技术栈） | Commit | 扫描文件 | 解析覆盖 | CBOM 组件 | 审查发现（P0/P1/P2/P3） | 资产概览（经典 / PQC混合 / 测试忽略） | 关键实测验证点 |
+## 30-second quickstart
+
+From the checkout, install the base package once with Python 3.11 or later. The included fixture scan runs offline with no optional extras, API key, or external repository.
+
+```sh
+python -m pip install -e .
+```
+
+**Linux**
+
+```sh
+out="$(mktemp -d)"
+rsa-auditor scan ./tests/fixtures --output-dir "$out" --no-llm
+rsa-auditor validate-cbom "$out/cbom.json"
+```
+
+**Windows PowerShell**
+
+```powershell
+$out = Join-Path ([System.IO.Path]::GetTempPath()) ('rsa-auditor-fixtures-' + [Guid]::NewGuid().ToString('N'))
+rsa-auditor scan .\tests\fixtures --output-dir $out --no-llm
+rsa-auditor validate-cbom (Join-Path $out 'cbom.json')
+```
+
+The bundled fixtures produce the following output.
+
+```text
+Mode           Files scanned  CBOM assets  Findings
+Deterministic  9              8            13
+CycloneDX 1.6 CBOM is valid.
+```
+
+## What it scans
+
+- **Source and configuration.** Python uses the standard-library AST. Go, Java, C, and C++ use Tree-sitter when installed and fall back to local rules. Supported inputs include Nginx, Envoy and Kubernetes YAML, Dockerfiles, dependency declarations (`go.mod`, `pyproject.toml`, `requirements*.txt`, `setup.cfg`, static literals in `setup.py`, and `pom.xml`), and X.509 files (`.pem`, `.crt`, `.cer`, and `.der`). The scanner records where `.key` files exist without reading their contents. Semgrep can run with the bundled local rules.
+- **CycloneDX 1.6.** `cbom.json` uses `cryptographic-asset` components and validates offline against the bundled BOM, SPDX, and JSF 0.82 schemas. Classical public-key algorithms carry `nistQuantumSecurityLevel: 0`.
+- **Classical risks and PQC.** Findings separate key exchange and harvest-now-decrypt-later (HNDL) risks from signature size and compatibility checks. Go or Nginx TLS curve pinning yields `RemovePinning`. Wallet or external-protocol use of `secp256k1` yields `ProtocolLockedManualReview`. The scanner also detects standardized PQC and hybrid usage, including Python `ML-KEM` with `X25519`, Go `crypto/mlkem`, Java JCA `ML-KEM`/`ML-DSA`/`SLH-DSA`, and OpenSSL 3.5 EVP calls. The report groups findings into classical assets to review, PQC/hybrid assets, and ignored test findings.
+- **Offline by default.** Optional `--llm` review sends locally redacted evidence to OpenAI Responses, DeepSeek, or another OpenAI-compatible Chat Completions endpoint. Redaction screens PEM private-key blocks, tokens, 64-digit hex keys, and connection credentials. Audits can fall back to local rules.
+- **Progress and CI.** Compare two snapshots with `rsa-auditor diff` and gate selected changes with `--fail-on` or `--fail-on-regression`.
+
+## Recorded open-source benchmarks (v0.3)
+
+These results came from `rsa-auditor scan <repo> --output-dir <out> --no-llm` runs in isolated directories. Repository status and file SHA-256 digests were unchanged after scanning, and every `cbom.json` passed `rsa-auditor validate-cbom`.
+
+| Repository (stack) | Commit | Files scanned | Parser coverage | CBOM components | Findings (P0/P1/P2/P3) | Asset overview (classical / PQC or hybrid / ignored tests) | What the run found |
 | --- | --- | ---: | --- | ---: | ---: | --- | --- |
-| [paramiko/paramiko](https://github.com/paramiko/paramiko)（Python SSH2） | `0e9ccb9` | 103 | Python AST 70 / X.509 21 / YAML 10 / 依赖 2 | 36 | 63（0 / 14 / 24 / 25） | 29 / **9** / 25 | `kex_mlkem.py` 精准识别为 5 条 `ML-KEM-768` + 4 条 `X25519MLKEM768`；`kex_ecdh_nist.py`/`kex_curve25519.py` 归类 `key_exchange`；21 个 `.key` 测试文件仅记存在性 |
-| [caddyserver/certmagic](https://github.com/caddyserver/certmagic)（Go TLS/ACME） | `cfd2020` | 47 | Tree-sitter Go 44 / YAML 2 / `go.mod` 1 | 8 | 12（0 / 6 / 0 / 6） | 6 / 0 / 6 | 提取 `go.mod` (`go 1.26.0`)；检出 `crypto.go`/`account.go` 生产 `RSA-2048/4096/8192` 与 `ECDSA-P256/P384`，测试文件内弱 `RSA-128` 与 `CipherSuites` 自动归入 `P3 · IgnoreTestOrMock` |
-| [ethereum/eth-keys](https://github.com/ethereum/eth-keys)（Web3 签名库） | `f636299` | 39 | Python AST 33 / YAML 5 / 依赖 1 | 1 | 6（0 / 0 / 4 / 2） | 4 / 0 / 2 | 提取 `pyproject.toml` (`coincurve>=21.0.0`)；4 条生产 `ECDSA-secp256k1` 命中全部精确路由至 **`ProtocolLockedManualReview`**（禁止误报自动切换 ML-DSA），测试工厂归入 `P3` |
+| [paramiko/paramiko](https://github.com/paramiko/paramiko) (Python SSH2) | `0e9ccb9` | 103 | Python AST 70 / X.509 21 / YAML 10 / dependency manifests 2 | 36 | 63 (0 / 14 / 24 / 25) | 29 / **9** / 25 | `kex_mlkem.py` yielded 5 `ML-KEM-768` and 4 `X25519MLKEM768` findings. `kex_ecdh_nist.py` and `kex_curve25519.py` were classified as `key_exchange`. The run recorded the presence of 21 test `.key` files. |
+| [caddyserver/certmagic](https://github.com/caddyserver/certmagic) (Go TLS/ACME) | `cfd2020` | 47 | Tree-sitter Go 44 / YAML 2 / `go.mod` 1 | 8 | 12 (0 / 6 / 0 / 6) | 6 / 0 / 6 | The run read `go 1.26.0` from `go.mod` and found production `RSA-2048/4096/8192` and `ECDSA-P256/P384` in `crypto.go` and `account.go`. Weak `RSA-128` and `CipherSuites` in test files were classified `P3 · IgnoreTestOrMock`. |
+| [ethereum/eth-keys](https://github.com/ethereum/eth-keys) (Web3 signing) | `f636299` | 39 | Python AST 33 / YAML 5 / dependency manifests 1 | 1 | 6 (0 / 0 / 4 / 2) | 4 / 0 / 2 | The run read `coincurve>=21.0.0` from `pyproject.toml`. All 4 production `ECDSA-secp256k1` findings were routed to **`ProtocolLockedManualReview`** for protocol review before considering ML-DSA. Test factories were classified P3. |
 
-此外，在 Paramiko V0.3 实测中同时验证了 **DeepSeek 在线审计（`LLM-Audited`）**：0 回退、0 警告，补充 9 条协议边界判读；以及 **`rsa-auditor diff`** 对 V0.2 → V0.3 快照的进度对比（消除 4 条 `kex_mlkem.py` 经典误报、新增 9 条 PQC/混合资产位置）。
+The recorded Paramiko v0.3 online DeepSeek audit finished in `LLM-Audited` mode with 0 fallbacks and 0 warnings, adding protocol-boundary classifications for 9 findings. The recorded v0.2 → v0.3 `diff` resolved 4 classical false positives in `kex_mlkem.py` and added 9 PQC/hybrid locations.
 
 <details>
-<summary>复现三仓离线实测命令（PowerShell）</summary>
+<summary>Reproduce the three offline scans in PowerShell</summary>
 
-先按下文安装带 `[parsers]` 的版本，并确认当前终端能调用 `rsa-auditor`。
+Install the `[parsers]` extra and make `rsa-auditor` available in the current shell.
 
 ```powershell
 $benchDir = Join-Path $env:TEMP ('rsa-auditor-bench-' + [Guid]::NewGuid().ToString('N'))
@@ -43,86 +91,81 @@ foreach ($repo in $repos.Keys) {
     $repoDir = Join-Path $benchDir $repo
     $outDir = Join-Path $benchDir "report-$repo"
     git init --quiet $repoDir
-    if ($LASTEXITCODE -ne 0) { throw "无法创建 $repo 的临时仓库" }
+    if ($LASTEXITCODE -ne 0) { throw "Could not initialize a temporary repository for $repo" }
     git -C $repoDir fetch --depth 1 $url $commit
-    if ($LASTEXITCODE -ne 0) { throw "无法获取 $repo 的固定提交" }
+    if ($LASTEXITCODE -ne 0) { throw "Could not fetch the pinned commit for $repo" }
     git -C $repoDir checkout --quiet --detach FETCH_HEAD
-    if ($LASTEXITCODE -ne 0) { throw "无法检出 $repo 的固定提交" }
+    if ($LASTEXITCODE -ne 0) { throw "Could not check out the pinned commit for $repo" }
     rsa-auditor scan $repoDir --output-dir $outDir --no-llm
-    if ($LASTEXITCODE -ne 0) { throw "$repo 扫描失败" }
+    if ($LASTEXITCODE -ne 0) { throw "Scan failed for $repo" }
     rsa-auditor validate-cbom (Join-Path $outDir 'cbom.json')
-    if ($LASTEXITCODE -ne 0) { throw "$repo CBOM 校验失败" }
+    if ($LASTEXITCODE -ne 0) { throw "CBOM validation failed for $repo" }
 }
 ```
 
 </details>
 
-## 安装
+## Install and scan a repository
 
-需要 Python 3.11 或更新版本。Windows 和 Linux 都可以使用本地解析。可选语言包缺失时，Go、Java 和 C/C++ 回退到内置规则，并在报告中显示解析模式。
+Use Python 3.11 or later on Windows or Linux. To enable the optional Tree-sitter parsers, install `.[parsers]`. If those parsers are missing, the report shows the local fallback mode.
 
 ```sh
 python -m pip install -e .
 python -m pip install -e ".[parsers]"
-```
-
-## 运行
-
-```sh
 rsa-auditor scan ./local-repo --output-dir ./audit-output --no-llm
 rsa-auditor validate-cbom ./audit-output/cbom.json
 rsa-auditor report ./audit-output/audited_findings.json --output ./audit-output/review.md
 ```
 
-输出目录必须位于扫描目标之外。省略 `--no-llm` 时依然离线，可重复使用 `--exclude` 指定相对于目标根目录的排除模式。`--fail-on P0` 或 `--fail-on P1` 在写出报告后按阈值返回退出码 `2`（P1 阈值包含 P0）。输入或校验失败返回 `1`。
+Put the output directory outside the repository being scanned. The default remains offline if you omit `--no-llm`. Repeat `--exclude` to exclude paths using globs relative to the scan target. `--fail-on P0` or `--fail-on P1` writes the reports before returning `2` on a finding at the threshold. The P1 threshold includes P0.
 
-| 输出 | 内容 |
+| Output | Contents |
 | --- | --- |
-| `cbom.json` | 通过随包官方 Schema 离线验证的 CycloneDX 1.6 密码学资产清单 |
-| `audited_findings.json` | 结构化审计结论、来源位置、风险依据、迁移建议和经核验的资料引用 |
-| `audit_report.md` | 审查摘要、按优先级排列的发现、解析覆盖和后续人工核对项 |
+| `cbom.json` | CycloneDX 1.6 inventory validated offline against the bundled official schemas |
+| `audited_findings.json` | Structured findings, source locations, risk rationale, migration recommendations, and verified references |
+| `audit_report.md` | Review summary, prioritized findings, scan coverage, and follow-up checks |
 
-证书与配置是静态证据，部署版本、证书链信任和握手状态需要部署方确认。TLS 密钥建立与应用签名分别评估。报告中的建议用于人工审查，扫描目标保持只读。
+Certificate and configuration findings come from static evidence. Have the deployment owner confirm deployed versions, certificate chain trust, and TLS negotiation. Review TLS key establishment and application signatures separately. Migration recommendations are for human review.
 
-### 比较两次扫描
+### Compare two scans
 
 ```sh
 rsa-auditor diff ./baseline/cbom.json ./current/cbom.json --output ./cbom-diff.md --json-output ./cbom-diff.json
 rsa-auditor diff ./baseline/audited_findings.json ./current/audited_findings.json --output ./audit-diff.md --fail-on-regression
 ```
 
-两份输入须为同一种快照。CBOM 使用 CycloneDX 1.6 官方 Schema 离线校验，按资产类型、名称及出现位置比较。审计快照记录优先级或建议动作的变更，报告列出各优先级的前后数量。省略 `--output` 时，Markdown 写到终端。`--json-output` 可同时保存结构化对比。请为输出使用单独的路径。
+Use two snapshots of the same type. The CBOM diff validates against CycloneDX 1.6 offline and compares asset types, names, and locations. The audit diff shows changes to priorities and recommended actions, plus counts before and after at each priority. Without `--output`, the Markdown goes to the terminal. `--json-output` saves a structured copy. Use separate paths for the inputs and outputs.
 
-默认比较成功时退出码为 `0`。启用 `--fail-on-regression` 后，新增 P0 或 P1 生产经典风险（排除测试与误报），或在 CBOM 中新增 NIST 量子安全等级为 0 的经典公钥资产或位置，会在写出报告后返回 `2`。输入类型不一致、校验或写入失败返回 `1`。
+With `--fail-on-regression`, the audit gate flags newly added P0 or P1 production classical risks, excluding tests and false positives. The CBOM gate flags new classical public-key assets or locations with NIST quantum security level 0. Both gates finish writing the reports before returning `2`.
 
-## CI/CD 门禁集成
+## CI checks
 
-[GitHub Actions 工作流](.github/workflows/cbom-audit.yml) 包含三项作业。
+The [GitHub Actions workflow](.github/workflows/cbom-audit.yml) runs three jobs:
 
-- `test` 在 Windows 和 Ubuntu 分别使用 Python 3.11 和 3.12 运行完整测试。
-- `package` 构建并检查 wheel 与源码包，从独立环境安装 wheel，验证离线扫描、Schema 校验、报告和 diff。
-- `cbom-audit` 离线扫描当前仓库，校验 CBOM，并在发现 P0 时阻断。若仓库包含 `.github/cbom-baseline/audited_findings.json`，还会启用基线回退检查。审计产物可从本次 CI 运行下载。
+- `test` runs the full suite on Windows and Ubuntu with Python 3.11 and 3.12.
+- `package` builds and checks the wheel and source distribution. It installs the wheel in a clean environment and exercises offline scan, schema validation, report, and diff.
+- `cbom-audit` scans the repository offline, validates the CBOM, and gates P0 findings. When `.github/cbom-baseline/audited_findings.json` exists, the job also checks for regressions. Review the reports in the run’s artifacts.
 
-| 退出码 | 含义 |
+| Exit code | Meaning |
 | --- | --- |
-| `0` | 扫描/校验/对比通过，未触发门禁阈值 |
-| `1` | 输入路径无效、参数冲突或 Schema 校验失败 |
-| `2` | 已正常写出完整报告，但命中 `--fail-on` 或 `--fail-on-regression` 阻断策略 |
+| `0` | The scan, validation, or comparison completed without triggering a gate. |
+| `1` | An invalid path, conflicting arguments, schema errors, or an output error prevented completion. |
+| `2` | The reports were written and `--fail-on` or `--fail-on-regression` found a match. |
 
-## 可选模型审计
+## Optional model review
 
-安装 `python -m pip install -e ".[llm]"` 后，显式使用 `--llm` 才会调用模型。不带此选项时，只运行本地规则。在线审计只发送本地脱敏后的证据。连接或请求失败时，报告会注明回退到本地规则。缓存按接口分开，保存在输出目录下的 `.rsa_auditor_cache/`。
+Install `python -m pip install -e ".[llm]"` and explicitly pass `--llm` to `scan`. Models receive evidence after local redaction. If connectivity or a request fails, the report records the fallback to local rules. The output directory holds separate interface caches under `.rsa_auditor_cache/`.
 
-Chat Completions 只需返回发现 ID 与四项分类。风险等级、说明和引用由本地规则生成。空内容、JSON 语法错误、字段错误或发现 ID 不匹配时，每个请求最多重试两次。若仍无有效结果，只有受影响的批次或发现使用本地规则。取得了部分有效模型结果时，报告标为 `LLM-Partial` 并保存这些结果的缓存；所有模型审计完成时，报告标为 `LLM-Audited`。DeepSeek 官方端点的最后一次重试会关闭思考模式。[DeepSeek JSON 模式](https://api-docs.deepseek.com/guides/json_mode/)
+Chat Completions returns a finding ID and four classification fields. Local rules produce risk grades, explanations, and references. Empty output, invalid JSON, invalid fields, and mismatched finding IDs can trigger up to two retries per request. Batches or findings without a valid result fall back to local rules. Reports use `LLM-Partial` if some model results are valid and cache those results, or `LLM-Audited` when all model audits complete. The last retry disables thinking at the official DeepSeek endpoint. [DeepSeek JSON mode](https://api-docs.deepseek.com/guides/json_mode/)
 
-`RSA_AUDITOR_API_MODE` 默认是 `auto`。未设置 `OPENAI_BASE_URL` 或其主机名为 `api.openai.com` 时使用 Responses API，其余地址使用 Chat Completions。可显式设置为 `responses` 或 `chat_completions`。
+`RSA_AUDITOR_API_MODE` defaults to `auto`. It selects Responses if `OPENAI_BASE_URL` is unset or its host is `api.openai.com`, and Chat Completions for other endpoints. Set it to `responses` or `chat_completions` to choose explicitly.
 
-### DeepSeek（Windows PowerShell）
+### DeepSeek setup in Windows PowerShell
 
-在项目目录执行。输入掩码仅隐藏终端上的键入内容，环境变量供当前终端及其子进程读取。
+Run these commands from the checkout. The prompt masks input on screen. Environment variables are available to the current terminal and its child processes.
 
 ```powershell
-$deepseekKey = Read-Host '输入 DeepSeek API Key' -AsSecureString
+$deepseekKey = Read-Host 'Enter DeepSeek API key' -AsSecureString
 $env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', $deepseekKey).Password
 $env:OPENAI_BASE_URL = 'https://api.deepseek.com'
 $env:RSA_AUDITOR_API_MODE = 'chat_completions'
@@ -130,17 +173,17 @@ $env:RSA_AUDITOR_FAST_MODEL = 'deepseek-flash'
 $env:RSA_AUDITOR_DEEP_MODEL = 'deepseek-v4-pro'
 ```
 
-`OPENAI_API_KEY` 优先；也可以改用 `DEEPSEEK_API_KEY`（仅用于 DeepSeek 官方 HTTPS 端点），或设置 `RSA_AUDITOR_PROVIDER=deepseek` 自动选择官方端点。模型变量未填时，DeepSeek 官方端点默认使用上面两款模型，其他端点默认使用 `gpt-5-mini` 和 `gpt-5`。网络超时可通过 `RSA_AUDITOR_API_TIMEOUT`（秒）覆盖。
+`OPENAI_API_KEY` takes precedence. You can use `DEEPSEEK_API_KEY` for the official DeepSeek HTTPS endpoint or set `RSA_AUDITOR_PROVIDER=deepseek` to select that endpoint. If model variables are unset, the official DeepSeek endpoint uses the two models above. Other endpoints default to `gpt-5-mini` and `gpt-5`. To override the network timeout, set `RSA_AUDITOR_API_TIMEOUT` in seconds.
 
-## 开发验收
+## Development checks
 
 ```sh
 python -m pip install -e ".[test,parsers,llm]"
 pytest -v
 ```
 
-测试复制样例到临时位置，并在运行时生成测试证书。脱敏、离线网络边界、扫描前后文件摘要、Schema 校验及模型 Mock 均在测试中核对。
+Tests copy the fixtures to a temporary location and generate test certificates at runtime. Coverage includes redaction, the offline network boundary, file hashes before and after scans, schema validation, and mocked model responses.
 
-## 许可证
+## License
 
-项目采用 [Apache License 2.0](LICENSE)。随包分发的 CycloneDX Schema 来源和署名见 [NOTICE](NOTICE) 与 [Schema 来源记录](src/rsa_auditor/resources/schemas/SOURCES.txt)。
+The project uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and the [schema source record](src/rsa_auditor/resources/schemas/SOURCES.txt) for the CycloneDX schema sources and attribution. The project's scan boundaries and vulnerability reporting process are documented in [SECURITY.md](SECURITY.md).

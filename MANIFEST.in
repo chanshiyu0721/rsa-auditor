@@ -1,3 +1,4 @@
+include README.zh-CN.md SECURITY.md
 recursive-include tests *.py
 recursive-include tests/fixtures *.go *.mod *.conf *.cpp *.java *.txt
 
