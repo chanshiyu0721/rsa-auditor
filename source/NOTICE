@@ -1,9 +1,0 @@
-rsa-auditor
-
-This distribution includes schemas from the CycloneDX specification,
-copyright (c) OWASP Foundation, distributed under the Apache License,
-Version 2.0. The bundled JSON Signature Format schema credits Anders
-Rundgren and the OpenKeyStore project.
-
-The schema source URLs, checksums and license are provided with the bundled
-schema files in the rsa_auditor/resources/schemas directory.

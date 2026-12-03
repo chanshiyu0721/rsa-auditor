@@ -1,4 +1,0 @@
-recursive-include tests *.py
-recursive-include tests/fixtures *.go *.mod *.conf *.cpp *.java *.txt
-
-global-exclude *.py[cod] .coverage .env .env.* *.env
