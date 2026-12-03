@@ -1,0 +1,164 @@
+name: CBOM & PQC Audit
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test,parsers,llm]"
+
+      - name: Run pytest suite
+        run: python -m pytest -v
+
+  package:
+    name: Python Distribution Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up minimum supported Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Build and validate wheel and source distribution
+        shell: bash
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Verify source distribution includes the test inputs
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from tarfile import open
+
+          (archive,) = Path("dist").glob("*.tar.gz")
+          with open(archive) as sdist:
+              files = {member.name.partition("/")[2] for member in sdist if member.isfile()}
+          expected = {"tests/conftest.py"}
+          expected.update(path.as_posix() for path in Path("tests/fixtures").rglob("*") if path.is_file())
+          if missing := sorted(expected - files):
+              raise SystemExit("Missing source distribution test inputs: " + ", ".join(missing))
+          PY
+
+      - name: Smoke test the installed wheel outside the checkout
+        shell: bash
+        run: |
+          VENV="${RUNNER_TEMP}/rsa-auditor-wheel"
+          REPORTS="${RUNNER_TEMP}/wheel-reports"
+          python -m venv "${VENV}"
+          "${VENV}/bin/python" -m pip install dist/*.whl
+          cd "${RUNNER_TEMP}"
+          "${VENV}/bin/rsa-auditor" scan "${GITHUB_WORKSPACE}/tests/fixtures" --output-dir "${REPORTS}" --no-llm
+          "${VENV}/bin/rsa-auditor" validate-cbom "${REPORTS}/cbom.json"
+          "${VENV}/bin/rsa-auditor" report "${REPORTS}/audited_findings.json" --output "${REPORTS}/rerendered.md"
+          cmp "${REPORTS}/audit_report.md" "${REPORTS}/rerendered.md"
+          "${VENV}/bin/rsa-auditor" diff "${REPORTS}/cbom.json" "${REPORTS}/cbom.json" \
+            --output "${REPORTS}/diff.md" --json-output "${REPORTS}/diff.json" --fail-on-regression
+
+  cbom-audit:
+    name: Read-Only CBOM Audit Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install rsa-auditor (offline parsers)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[parsers]"
+
+      - name: Run read-only CBOM scan (fail on P0)
+        shell: bash
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/cbom-audit"
+          mkdir -p "${OUT_DIR}"
+          rsa-auditor scan . \
+            --output-dir "${OUT_DIR}" \
+            --no-llm \
+            --fail-on P0
+
+      - name: Validate CycloneDX 1.6 CBOM
+        if: always()
+        shell: bash
+        run: |
+          CBOM_FILE="${RUNNER_TEMP}/cbom-audit/cbom.json"
+          if [ ! -f "${CBOM_FILE}" ]; then
+            echo "::error::The audit did not produce cbom.json."
+            exit 1
+          fi
+          rsa-auditor validate-cbom "${CBOM_FILE}"
+
+      - name: Check baseline regression (optional)
+        if: always()
+        shell: bash
+        run: |
+          BASELINE=".github/cbom-baseline/audited_findings.json"
+          CURRENT="${RUNNER_TEMP}/cbom-audit/audited_findings.json"
+          if [ ! -f "${BASELINE}" ]; then
+            echo "No baseline file at ${BASELINE}; skipping regression diff."
+            exit 0
+          fi
+          if [ ! -f "${CURRENT}" ]; then
+            echo "::error::The audit did not produce audited_findings.json."
+            exit 1
+          fi
+          rsa-auditor diff "${BASELINE}" "${CURRENT}" \
+            --output "${RUNNER_TEMP}/cbom-audit/audit-diff.md" \
+            --json-output "${RUNNER_TEMP}/cbom-audit/audit-diff.json" \
+            --fail-on-regression
+
+      - name: Upload CBOM & audit artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cbom-audit-artifacts
+          path: ${{ runner.temp }}/cbom-audit/
+          if-no-files-found: warn
