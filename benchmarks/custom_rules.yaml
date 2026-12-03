@@ -1,0 +1,9 @@
+rules:
+  - id: bench-corp-rsa
+    languages: [python]
+    pattern: '\bcorp_crypto\.sign_rsa\s*\('
+    algorithm: RSA-2048
+    asset_type: algorithm
+    usage_hint: signature
+    library: corp_crypto
+    confidence: high

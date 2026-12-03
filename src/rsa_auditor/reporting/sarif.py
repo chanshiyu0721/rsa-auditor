@@ -117,6 +117,8 @@ def _sarif_result(finding: ReportFinding, suppressed: bool) -> dict[str, Any]:
         }],
         "properties": {"auditPriority": priority, "recommendedAction": action},
     }
+    if evidence.fingerprint is not None:
+        result["partialFingerprints"] = {"rsaAuditorFingerprint/v1": evidence.fingerprint}
     # Keep waived findings visible in the file. The reason and owner remain in
     # the audit report, where they do not become GitHub code scanning metadata.
     if is_waived(finding):

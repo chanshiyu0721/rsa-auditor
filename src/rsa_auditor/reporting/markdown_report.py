@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..auditor.knowledge import _sources
 from ..auditor.schemas import AuditedFinding, AuditMode
 from ..auditor.waivers import WaiverAnnotation, expiry_warning
-from ..models import Confidence, LineNumber, RawFinding, ScanSummary
+from ..models import Confidence, Fingerprint, LineNumber, RawFinding, ScanSummary
 from ..pqc import is_classical_audit_asset, is_pqc_algorithm
 from ..security.redactor import redact_text
 
@@ -37,6 +37,7 @@ class FindingEvidence(BaseModel):
     algorithm: str
     usage_hint: str
     confidence: Confidence
+    fingerprint: Fingerprint | None = None
     library: str | None = None
     library_version: str | None = None
     key_size: int | None = None
@@ -90,6 +91,8 @@ def build_audit_document(
     safe_summary = summary.model_copy(update={
         "target_name": safe_text(summary.target_name),
         "warnings": [safe_text(warning) for warning in summary.warnings],
+        "skipped_files": [safe_text(path_and_reason) for path_and_reason in summary.skipped_files],
+        "unreadable_directories": [safe_text(path) for path in summary.unreadable_directories],
         "dependencies": [
             dependency.model_copy(update={
                 field: safe_text(value)
@@ -189,6 +192,20 @@ def render_markdown(document: AuditDocument) -> str:
         lines.append("| 无发现 | 0 |")
 
     lines.extend(["", "## 扫描覆盖", ""])
+    if summary.files_discovered or not summary.files_scanned:
+        lines.append(
+            f"- 发现 {summary.files_discovered} / 成功扫描 {summary.files_scanned} / 跳过 {summary.files_skipped}"
+        )
+    else:
+        lines.append(f"- 成功扫描 {summary.files_scanned}。该历史快照未记录发现和跳过数量。")
+    if summary.skipped_files:
+        reasons = Counter(entry.rpartition(": ")[2] for entry in summary.skipped_files)
+        lines.append("- 跳过原因：" + "、".join(f"{_escape(reason)} {count}" for reason, count in sorted(reasons.items())))
+        lines.extend(["", "### 跳过的文件", ""])
+        lines.extend(f"- {_escape(entry)}" for entry in summary.skipped_files)
+    if summary.unreadable_directories:
+        lines.extend(["", f"### 无法列出内容的目录（{len(summary.unreadable_directories)}）", ""])
+        lines.extend(f"- {_escape(path)}" for path in summary.unreadable_directories)
     if summary.parser_modes:
         for mode, count in sorted(summary.parser_modes.items()):
             lines.append(f"- {_escape(mode)}：{count}")
@@ -229,6 +246,8 @@ def render_markdown(document: AuditDocument) -> str:
             f"- 风险依据：{_escape(item.rationale)}",
             f"- 人工核对：{_escape(item.migration_notes)}",
         ])
+        if evidence.fingerprint is not None:
+            lines.append(f"- 稳定指纹：`{evidence.fingerprint}`")
         if item.waiver is not None:
             lines.append(f"- 豁免：{_waiver_text(item.waiver)}")
         for reference in item.references:

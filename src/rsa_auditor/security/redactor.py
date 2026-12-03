@@ -56,8 +56,8 @@ def _hide_credentials(match: re.Match[str]) -> str:
     return match["scheme"] + "[REDACTED_CREDENTIALS]"
 
 
-def redact_text(text: str) -> RedactResult:
-    """Redact recognized secrets before sharing source or storing derived text."""
+def redact_text(text: str, *, preserve_lines: bool = False) -> RedactResult:
+    """Redact recognized secrets and optionally retain source line numbering."""
     count = 0
     for pattern, placeholder in (
         (_PEM, "[REDACTED_PRIVATE_KEY_BLOCK]"),
@@ -68,6 +68,14 @@ def redact_text(text: str) -> RedactResult:
         (_HEX, "[REDACTED_HEX_KEY]"),
         (_BASE64_LINE, "[REDACTED_SECRET]"),
     ):
-        text, matched = pattern.subn(placeholder, text)
+        if preserve_lines:
+            def replacement(match: re.Match[str]) -> str:
+                result = placeholder(match) if callable(placeholder) else placeholder
+                missing = match[0].count("\n") - result.count("\n")
+                return result + "\n" * missing
+
+            text, matched = pattern.subn(replacement, text)
+        else:
+            text, matched = pattern.subn(placeholder, text)
         count += matched
     return RedactResult(text, count)

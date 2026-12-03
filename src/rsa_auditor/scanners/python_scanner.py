@@ -811,6 +811,7 @@ class PythonScanner(BaseScanner):
             return ScanResult(
                 warnings=[f"{source.relative}{location}: Python AST parse failed"],
                 parser_mode="python_ast_error",
+                parse_failed=True,
             )
         visitor = _PythonCalls(source, tree)
         visitor.visit(tree)

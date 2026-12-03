@@ -105,10 +105,21 @@ def _properties_for_algorithm(
     return result
 
 
-def occurrence_finding_property(location: str, line: int, symbol: str) -> str:
+def _occurrence_key(location: str, line: int, symbol: str) -> str:
     """Identify a position without putting raw text into a property key."""
     identity = json.dumps((location, line, symbol), ensure_ascii=False).encode("utf-8")
-    return f"rsa-auditor:occurrence-finding-id:{sha256(identity).hexdigest()}"
+    return sha256(identity).hexdigest()
+
+
+def occurrence_finding_property(location: str, line: int, symbol: str) -> str:
+    return f"rsa-auditor:occurrence-finding-id:{_occurrence_key(location, line, symbol)}"
+
+
+OCCURRENCE_FINGERPRINT_PREFIX = "rsa-auditor:occurrence-fingerprint:"
+
+
+def occurrence_fingerprint_property(location: str, line: int, symbol: str) -> str:
+    return f"{OCCURRENCE_FINGERPRINT_PREFIX}{_occurrence_key(location, line, symbol)}"
 
 
 def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str, Any]:
@@ -116,6 +127,7 @@ def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str,
     components: dict[str, dict[str, Any]] = {}
     evidence: dict[str, dict[tuple[str, int, str], dict[str, Any]]] = {}
     finding_ids: dict[str, dict[tuple[str, int, str], set[str]]] = {}
+    fingerprints: dict[str, dict[tuple[str, int, str], set[str]]] = {}
 
     def add_asset(ref: str, name: str, properties: dict[str, Any], finding: RawFinding) -> None:
         if ref not in components:
@@ -127,12 +139,15 @@ def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str,
             }
             evidence[ref] = {}
             finding_ids[ref] = {}
+            fingerprints[ref] = {}
         location = _safe(finding.file_path)
         symbol = _safe(finding.symbol_name)
         occurrence = {"location": location, "line": finding.start_line, "symbol": symbol}
         position = (location, finding.start_line, symbol)
         evidence[ref][position] = occurrence
         finding_ids[ref].setdefault(position, set()).add(finding.finding_id)
+        if finding.fingerprint is not None:
+            fingerprints[ref].setdefault(position, set()).add(finding.fingerprint)
 
     def add_algorithm(
         name: str,
@@ -246,6 +261,10 @@ def build_cbom(findings: Sequence[RawFinding], *, target_name: str) -> dict[str,
             {"name": occurrence_finding_property(*key), "value": next(iter(positions[key]))}
             for key in sorted(positions) if len(positions[key]) == 1
         ]
+        properties.extend(
+            {"name": occurrence_fingerprint_property(*key), "value": next(iter(values))}
+            for key, values in sorted(fingerprints[ref].items()) if len(values) == 1
+        )
         if properties:
             component["properties"] = properties
     return {

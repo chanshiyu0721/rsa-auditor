@@ -11,7 +11,14 @@ import typer
 from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
+from typer.core import TyperGroup
 
+try:
+    from typer._click.exceptions import UsageError
+except ImportError:  # Older Typer releases depend on external Click.
+    from click.exceptions import UsageError
+
+from .auditor.cache import CACHE_FILENAME
 from .auditor.gpt_auditor import audit_findings
 from .auditor.waivers import apply_waivers, is_waived, read_waivers
 from .cbom.cyclonedx import build_cbom
@@ -25,10 +32,27 @@ from .reporting.markdown_report import (
     safe_text,
 )
 from .reporting.sarif import build_sarif
+from .scanners.custom_rules import load_custom_rules
 from .scanners.orchestrator import scan_repository
 
 
+class _AuditorGroup(TyperGroup):
+    def main(self, *args, standalone_mode=True, **kwargs):
+        if not standalone_mode:
+            return super().main(*args, standalone_mode=False, **kwargs)
+        try:
+            status = super().main(*args, standalone_mode=False, **kwargs)
+        except UsageError as error:
+            typer.echo(f"Error: {safe_text(error.format_message())}", err=True)
+            raise SystemExit(1) from None
+        except typer.Abort:
+            typer.echo("Aborted!", err=True)
+            raise SystemExit(1) from None
+        raise SystemExit(status)
+
+
 app = typer.Typer(
+    cls=_AuditorGroup,
     help="Read-only cryptographic inventory and migration assessment.",
     no_args_is_help=True,
     pretty_exceptions_show_locals=False,
@@ -126,7 +150,12 @@ def scan(
         bool, typer.Option(help="Include suppressed test and ignored findings in SARIF."),
     ] = False,
     waivers: Annotated[Path | None, typer.Option(help="Local YAML waiver policy.")] = None,
+    rules_file: Annotated[Path | None, typer.Option(help="Local YAML rules for custom crypto APIs.")] = None,
+    strict_coverage: Annotated[
+        bool, typer.Option(help="Return 3 for incomplete scan coverage. A risk gate takes precedence."),
+    ] = False,
 ) -> None:
+    """Scan read-only. Exit codes are 0 success, 1 input error, 2 risk gate, and 3 coverage gate."""
     if no_llm and llm:
         _fail("--no-llm and --llm are mutually exclusive")
     if sarif_include_suppressed and not sarif:
@@ -138,23 +167,31 @@ def scan(
             _fail("the scan target must be a directory")
         if output.is_relative_to(root):
             _fail("the output directory must be outside the scan target")
-        skip_files: tuple[str, ...] = ()
-        waiver_set = None
-        if waivers is not None:
-            waiver_file = waivers.resolve(strict=True)
-            report_names = ["cbom.json", "audited_findings.json", "audit_report.md"]
-            if sarif:
-                report_names.append("results.sarif")
-            if any(_same_destination(waiver_file, output / name) for name in report_names):
-                _fail("the waiver file must be separate from scan outputs")
-            waiver_set = read_waivers(waiver_file)
-            if waiver_file.is_relative_to(root):
-                skip_files = (waiver_file.relative_to(root).as_posix(),)
+        report_names = ["cbom.json", "audited_findings.json", "audit_report.md"]
+        if sarif:
+            report_names.append("results.sarif")
+        destinations = [output / name for name in report_names]
+        cache = _cache_location(output) if llm else None
+        if cache is not None:
+            destinations.append(cache / CACHE_FILENAME)
+        skip_files = []
+        for policy, label in ((waivers, "waiver"), (rules_file, "custom rules")):
+            if policy is None:
+                continue
+            policy_path = policy.resolve(strict=True)
+            if any(_same_destination(policy_path, destination) for destination in destinations):
+                _fail(f"the {label} file must be separate from scan outputs")
+            if policy_path.is_relative_to(root):
+                skip_files.append(policy_path.relative_to(root).as_posix())
+        waiver_set = read_waivers(waivers.resolve(strict=True)) if waivers is not None else None
+        custom_rules = load_custom_rules(rules_file) if rules_file is not None else ()
         # Pass the spelling of the original target so the scanner can reject a linked root.
-        raw, summary = scan_repository(target_path.absolute(), exclude=tuple(exclude or ()), skip_files=skip_files)
+        raw, summary = scan_repository(
+            target_path.absolute(), exclude=tuple(exclude or ()), skip_files=tuple(skip_files),
+            custom_rules=custom_rules,
+        )
         bom = build_cbom(raw, target_name=summary.target_name)
         _reject_cbom_errors(bom)
-        cache = _cache_location(output) if llm else None
         settings = Settings.from_env() if llm else Settings()
         if llm and raw:
             typer.echo(
@@ -190,6 +227,12 @@ def scan(
     console.print(table)
     typer.echo(f"Reports: {output}")
 
+    coverage_failed = strict_coverage and (summary.files_skipped > 0 or bool(summary.unreadable_directories))
+    if coverage_failed:
+        typer.echo(
+            f"Coverage incomplete: {summary.files_skipped} supported file(s) skipped, "
+            f"{len(summary.unreadable_directories)} unreadable directory(s).", err=True,
+        )
     if fail_on is not None:
         failing_tiers = {"P0"} if fail_on == FailThreshold.P0 else {"P0", "P1"}
         if any(
@@ -200,6 +243,8 @@ def scan(
             for item in document.findings
         ):
             raise typer.Exit(2)
+    if coverage_failed:
+        raise typer.Exit(3)
 
 
 @app.command()

@@ -114,7 +114,7 @@ class JavaCScanner(BaseScanner):
     def _java(self, source: Source) -> ScanResult:
         parsed = c_like_source(source, "java")
         code = code_only(parsed.text)
-        result = ScanResult(parser_mode=parsed.mode)
+        result = ScanResult(parser_mode=parsed.mode, parse_failed=parsed.parse_failed)
         has_bc = bool(re.search(r"\b(?:org\s*\.\s*bouncycastle|BouncyCastleProvider)\b", code))
         for match in _JAVA_API.finditer(parsed.text):
             if code[match.start()] == " " or not parsed.has_structure(
@@ -211,7 +211,7 @@ class JavaCScanner(BaseScanner):
     def _c(self, source: Source, language: str) -> ScanResult:
         parsed = c_like_source(source, language)
         code = code_only(parsed.text)
-        result = ScanResult(parser_mode=parsed.mode)
+        result = ScanResult(parser_mode=parsed.mode, parse_failed=parsed.parse_failed)
         for match in _C_API.finditer(code):
             symbol = match[1]
             args_code = code[match.end():match.end() + 350]

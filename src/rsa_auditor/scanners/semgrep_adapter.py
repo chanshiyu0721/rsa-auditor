@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from importlib.resources import files
 import json
 import os
@@ -11,6 +12,8 @@ import subprocess
 import tempfile
 from typing import Callable
 
+from ..fingerprints import statement_feature
+from ..security.redactor import redact_text
 from .base import ScanResult, Source
 
 
@@ -118,6 +121,14 @@ def _run(
     if not isinstance(payload, dict):
         raise ValueError("Invalid Semgrep output")
     result = ScanResult()
+
+    @lru_cache(maxsize=1)
+    def staged_evidence(relative: str) -> tuple[Source, list[str]]:
+        path = tree / relative
+        source = Source(path, relative, path.read_bytes().decode("utf-8"))
+        redacted = redact_text(source.text, preserve_lines=True).text.splitlines()
+        return source, redacted
+
     for hit in payload.get("results", ()):
         if not isinstance(hit, dict):
             continue
@@ -131,16 +142,19 @@ def _run(
         end_line = hit.get("end", {}).get("line", line)
         if type(line) is not int or type(end_line) is not int or line < 1 or end_line < line:
             continue
-        staged_path = tree / relative
-        source = Source(staged_path, relative, staged_path.read_bytes().decode("utf-8"))
+        source, redacted = staged_evidence(relative)
         if line > len(source.line_starts) or end_line > len(source.line_starts):
             continue
         language, algorithm, symbol, library, usage = rule
-        result.findings.append(source.finding(
+        finding = source.finding(
             line=line, end_line=end_line, scanner="semgrep", language=language,
             symbol_name=symbol, asset_type="algorithm", algorithm=algorithm, library=library,
             usage_hint=usage, confidence="medium",
-        ))
+        )
+        result.findings.append(finding)
+        result.statement_features[finding.finding_id] = statement_feature(
+            "\n".join(redacted[line - 1:end_line]), language,
+        )
     if payload.get("errors"):
         result.warnings.append("Semgrep returned local parsing or rule errors")
     return result, False

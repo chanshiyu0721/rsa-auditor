@@ -8,11 +8,14 @@ from pathlib import Path, PurePosixPath
 import os
 import stat
 
+from rsa_auditor.fingerprints import assign_fingerprints, statement_feature
 from rsa_auditor.models import DependencyEvidence, RawFinding, ScanSummary
+from rsa_auditor.security.redactor import redact_text
 
 from .base import Source
 from .cert_scanner import CertificateScanner
 from .config_scanner import ConfigScanner, DependencyScanner
+from .custom_rules import CustomRule, custom_rule_language, scan_custom_rules
 from .go_scanner import GoScanner
 from .java_c_scanner import JavaCScanner
 from .js_ts_scanner import JsTsScanner
@@ -26,6 +29,14 @@ _EXCLUDED = {
 }
 _MAX_BYTES = 4 * 1024 * 1024
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_READ_FAILURES = {
+    "linked or non-regular file skipped": "linked_or_non_regular",
+    "linked path skipped": "linked_or_non_regular",
+    "file changed during traversal": "linked_or_non_regular",
+    "file exceeds 4 MiB scan limit": "size_limit",
+    "source encoding is not UTF-8": "non_utf8",
+    "binary content skipped": "non_utf8",
+}
 
 
 def _linked(info: os.stat_result) -> bool:
@@ -54,11 +65,19 @@ def _excluded(relative: str, patterns: tuple[str, ...]) -> bool:
     )
 
 
-def _paths(root: Path, patterns: tuple[str, ...], warnings: list[str]):
+def _coverage_path(relative: str) -> str:
+    return " ".join(redact_text(relative).text.splitlines())
+
+
+def _paths(root: Path, patterns: tuple[str, ...], warnings: list[str], unreadable: set[str]):
+    def cannot_read(relative: str) -> None:
+        unreadable.add(relative)
+        warnings.append(f"{_coverage_path(relative)}: directory could not be read")
+
     def walk_error(error: OSError) -> None:
         path = Path(error.filename) if error.filename else root
         relative = path.relative_to(root).as_posix() if path.is_relative_to(root) else "."
-        warnings.append(f"{relative}: directory could not be read")
+        cannot_read(relative)
 
     for directory, subfolders, names in os.walk(root, topdown=True, onerror=walk_error, followlinks=False):
         folder = Path(directory)
@@ -74,7 +93,7 @@ def _paths(root: Path, patterns: tuple[str, ...], warnings: list[str]):
                 else:
                     allowed.append(name)
             except OSError:
-                warnings.append(f"{relative}: directory could not be read")
+                cannot_read(relative)
         subfolders[:] = allowed
         for name in sorted(names):
             candidate = folder / name
@@ -136,6 +155,7 @@ class _VersionIndex:
 
 def scan_repository(
     root: Path, *, exclude: tuple[str, ...] = (), skip_files: tuple[str, ...] = (),
+    custom_rules: tuple[CustomRule, ...] = (),
 ) -> tuple[list[RawFinding], ScanSummary]:
     """Scan supported local files in a directory, returning assets and coverage evidence."""
     root = _root(root)
@@ -149,10 +169,17 @@ def scan_repository(
     parser_modes: Counter[str] = Counter()
     dependencies: list[DependencyEvidence] = []
     findings: list[RawFinding] = []
-    files_scanned = 0
+    custom_findings: list[RawFinding] = []
+    statement_features: dict[str, str] = {}
+    files_discovered = 0
+    skipped_files: list[str] = []
+    unreadable_directories: set[str] = set()
     supplement_candidates: list[Path] = []
 
-    for path in _paths(root, exclude, warnings):
+    def skip(relative: str, category: str) -> None:
+        skipped_files.append(f"{_coverage_path(relative)}: {category}")
+
+    for path in _paths(root, exclude, warnings, unreadable_directories):
         relative = path.relative_to(root).as_posix()
         if relative in excluded_files:
             continue
@@ -161,7 +188,11 @@ def scan_repository(
         is_dependency = dependencies_scanner.supports(path)
         if scanner is None and not is_certificate and not is_dependency:
             continue
+        files_discovered += 1
         try:
+            results = []
+            parse_failed = False
+            source = None
             if is_certificate and path.suffix.casefold() == ".key":
                 # Preserve presence metadata without opening private-key files.
                 info = path.lstat()
@@ -171,7 +202,7 @@ def scan_repository(
             else:
                 data = _read(root, path)
             if is_certificate:
-                result = certificate.scan(relative, data)
+                results.append(certificate.scan(relative, data))
             else:
                 source = _text_source(root, path, data)
                 if is_dependency:
@@ -179,34 +210,42 @@ def scan_repository(
                     dependencies.extend(versions)
                     warnings.extend(errors)
                     parser_modes["dependency_manifest"] += 1
+                    parse_failed = bool(errors)
                 if scanner is not None:
-                    result = scanner.scan(source)
+                    results.append(scanner.scan(source))
                     if path.suffix.casefold() in {".go", ".py"}:
                         supplement_candidates.append(path)
-                else:
-                    files_scanned += 1
-                    continue
+                if custom_rules and (language := custom_rule_language(path)):
+                    custom = scan_custom_rules(source, language, custom_rules)
+                    results.append(custom)
+            redacted_lines = None
+            if source is not None and any(result.findings for result in results):
+                redacted_source = redact_text(source.text, preserve_lines=True)
+                redacted_lines = redacted_source.text.split("\n")
+            for result in results:
+                warnings.extend(result.warnings)
+                if result.parser_mode:
+                    parser_modes[result.parser_mode] += 1
+                parse_failed |= result.parse_failed
+                for hit in result.findings:
+                    destination = custom_findings if hit.scanner == "custom_rules" else findings
+                    destination.append(hit)
+                    if redacted_lines is not None:
+                        statement = "\n".join(redacted_lines[hit.start_line - 1:hit.end_line])
+                        statement_features[hit.finding_id] = statement_feature(statement, hit.language)
+            if parse_failed:
+                skip(relative, "parse_error")
         except OSError:
             warnings.append(f"{relative}: file could not be read")
-            continue
+            skip(relative, "unreadable")
         except ValueError as exc:
             # Never expose external parser diagnostics containing private file content.
-            known = {
-                "linked or non-regular file skipped", "file exceeds 4 MiB scan limit",
-                "linked path skipped", "file changed during traversal",
-                "source encoding is not UTF-8", "binary content skipped",
-            }
-            message = str(exc) if str(exc) in known else "local parse failed"
+            message = str(exc) if str(exc) in _READ_FAILURES else "local parse failed"
             warnings.append(f"{relative}: {message}")
-            continue
+            skip(relative, _READ_FAILURES.get(message, "parse_error"))
         except RecursionError:
             warnings.append(f"{relative}: input exceeded parser nesting limits")
-            continue
-        files_scanned += 1
-        findings.extend(result.findings)
-        warnings.extend(result.warnings)
-        if result.parser_mode:
-            parser_modes[result.parser_mode] += 1
+            skip(relative, "parse_error")
 
     findings = go_scanner.with_package_usage(findings)
     supplemental, semgrep_skipped = run_semgrep(
@@ -225,6 +264,14 @@ def scan_repository(
         ):
             continue
         findings.append(hit)
+        if feature := supplemental.statement_features.get(hit.finding_id):
+            statement_features[hit.finding_id] = feature
+    primary = {(item.file_path, item.start_line, item.algorithm) for item in findings}
+    for hit in custom_findings:
+        location = (hit.file_path, hit.start_line, hit.algorithm)
+        if location not in primary:
+            findings.append(hit)
+            primary.add(location)
 
     if parser_modes["regex_fallback"]:
         warnings.append(f'parser_mode="regex_fallback" used for {parser_modes["regex_fallback"]} file(s)')
@@ -236,10 +283,14 @@ def scan_repository(
     )
     summary = ScanSummary(
         target_name=root.name or root.anchor,
-        files_scanned=files_scanned,
+        files_discovered=files_discovered,
+        files_scanned=files_discovered - len(skipped_files),
+        files_skipped=len(skipped_files),
+        skipped_files=skipped_files,
+        unreadable_directories=[_coverage_path(path) for path in sorted(unreadable_directories)],
         warnings=warnings,
         semgrep_skipped=semgrep_skipped,
         parser_modes=dict(sorted(parser_modes.items())),
         dependencies=sorted(dependencies, key=lambda item: (item.file_path, item.start_line, item.library)),
     )
-    return assets, summary
+    return assign_fingerprints(assets, statement_features), summary

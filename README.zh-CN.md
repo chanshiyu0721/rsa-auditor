@@ -109,6 +109,18 @@ foreach ($repo in $repos.Keys) {
 
 </details>
 
+## 可复现的资产识别基准（v0.5）
+
+安装项目后，在仓库根目录执行 `python benchmarks/run_benchmark.py`。内置语料涵盖 29 个文件、177 行、42 个资产正例和 17 个负例，包含多语言源码、TLS 配置、现场生成的 X.509 证书和自定义 SDK 规则。离线运行发出 0 次模型请求，28 个 CBOM 组件通过校验。[语料、标注与计分方法](benchmarks/README.md)
+
+| 资产精确率 | 资产召回率 | F1 | 负例误报率 | 用途准确率 | 动作准确率 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 97.56%（40/41） | 95.24%（40/42） | 96.39% | 0.00%（0/17） | 92.86%（39/42） | 88.89%（8/9） |
+
+在 Windows x64、Python 3.12 及已安装可选解析器的环境中，本次**扫描耗时 148.58 ms，审计耗时 4.82 ms**，平均 **5.29 ms/文件**。按本次实测吞吐折算，约 **8.67 秒/万行**。诊断列出 2 个漏检和 1 个额外的通用 ECDH 发现。`ProtocolLockedManualReview` 命中 3/4，`RemovePinning` 命中 4/4。
+
+配置模型服务后，显式添加 `--with-llm` 可对同一组合成输入做在线消融对比。Markdown 输出对照评分、耗时和请求尝试次数。添加 `--json` 可取得结构化指标与逐项分类变化。
+
 ## 安装
 
 需要 Python 3.11 或更新版本。Windows 和 Linux 都可以使用本地解析。可选语言包缺失时，Go、Java 和 C/C++ 回退到内置规则，并在报告中显示解析模式。
@@ -128,6 +140,8 @@ rsa-auditor report ./audit-output/audited_findings.json --output ./audit-output/
 
 输出目录必须位于扫描目标之外。省略 `--no-llm` 时依然离线，可重复使用 `--exclude` 指定相对于目标根目录的排除模式。`--fail-on P0` 或 `--fail-on P1` 在写出报告后按阈值返回退出码 `2`（P1 阈值包含 P0）。输入或校验失败返回 `1`。
 
+启用 `--strict-coverage` 后，若发现任何受支持文件不可读、属于链接、超过 4 MiB、编码不受支持或无法完整解析，工具会先生成报告，再以退出码 `3` 报告覆盖不足。报告列出发现、成功扫描、跳过的数量和原因。无法列出内容的目录也会触发门禁，并单独列示。缺少可选语法解析器时使用本地回退；已安装的解析器拒绝文件时，保留回退识别出的发现，并将该文件计为跳过。
+
 | 输出 | 内容 |
 | --- | --- |
 | `cbom.json` | 通过随包官方 Schema 离线验证的 CycloneDX 1.6 密码学资产清单 |
@@ -139,7 +153,7 @@ rsa-auditor report ./audit-output/audited_findings.json --output ./audit-output/
 
 ### 导出 SARIF
 
-`--sarif` 输出仓库相对路径和发现的起始、结束行。P0 与 P1 对应 `error`，P2 对应 `warning`，P3 对应 `note`。使用 `--sarif-include-suppressed` 可以保留被忽略的测试、Mock 和误报，标为抑制的 `note`。有效豁免使用通用说明标记为外部抑制。
+`--sarif` 输出仓库相对路径、发现的起始和结束行，以及稳定指纹。P0 与 P1 对应 `error`，P2 对应 `warning`，P3 对应 `note`。使用 `--sarif-include-suppressed` 可以保留被忽略的测试、Mock 和误报，标为抑制的 `note`。有效豁免使用通用说明标记为外部抑制。
 
 ### 比较两次扫描
 
@@ -148,18 +162,17 @@ rsa-auditor diff ./baseline/cbom.json ./current/cbom.json --output ./cbom-diff.m
 rsa-auditor diff ./baseline/audited_findings.json ./current/audited_findings.json --output ./audit-diff.md --fail-on-regression
 ```
 
-两份输入须为同一种快照。CBOM 使用 CycloneDX 1.6 官方 Schema 离线校验，按资产类型、名称及出现位置比较。审计快照记录优先级或建议动作的变更，报告列出各优先级的前后数量。省略 `--output` 时，Markdown 写到终端。`--json-output` 可同时保存结构化对比。请为输出使用单独的路径。
+两份输入须为同一种快照。CBOM 使用 CycloneDX 1.6 官方 Schema 离线校验。两种 diff 均优先按稳定指纹匹配，旧快照没有指纹时回退至原有的位置匹配。只有行号移动的发现继续存在，另列入 `relocated`。审计快照记录优先级或建议动作的变更，报告列出各优先级的前后数量。省略 `--output` 时，Markdown 写到终端。`--json-output` 可同时保存结构化对比。请为输出使用单独的路径。
 
 默认比较成功时退出码为 `0`。启用 `--fail-on-regression` 后，新增 P0 或 P1 生产经典风险（排除测试与误报），或在 CBOM 中新增 NIST 量子安全等级为 0 的经典公钥资产或位置，会在写出报告后返回 `2`。输入类型不一致、校验或写入失败返回 `1`。
 
 ### 带到期时间的豁免
 
-`scan` 和 `diff` 可通过 `--waivers` 读取已评审的 YAML。每条使用 `audited_findings.json` 中的 `finding_id`，或扫描根目录下的 POSIX 相对路径 `file_path` 和 `algorithm` 精确匹配。
+`scan` 和 `diff` 可通过 `--waivers` 读取已评审的 YAML。每条豁免选择一种匹配方式，即 `fingerprint`、`finding_id`，或 `file_path` 与 `algorithm` 的组合。从 `audited_findings.json` 对应发现的 `evidence` 复制 16 位 `fingerprint`，行号移动时仍可命中。`file_path` 使用相对于扫描根目录的 POSIX 路径。
 
 ```yaml
 waivers:
-  - file_path: go_service/tls_server.go
-    algorithm: ECDH-P256
+  - fingerprint: '0123456789abcdef'
     reason: TLS 升级已安排在下一维护窗口。
     owner: Platform Security
     expires: 2027-06-30
@@ -172,14 +185,36 @@ rsa-auditor diff ./baseline/audited_findings.json ./audit-output/audited_finding
   --waivers ./.rsa-auditor-waivers.yaml --fail-on-regression
 ```
 
-豁免在 UTC 到期日当天仍有效。资产继续列入 CBOM，报告保留原有优先级，并记录负责人、原因和到期日。有效豁免跳过门禁；过期后提示重新评审，并按常规规则参与门禁。`diff` 使用显式传入的策略文件。V0.4.0 生成的 CBOM 支持按发现 ID 豁免，旧 CBOM 可按路径和算法匹配。
+豁免在 UTC 到期日当天仍有效。资产继续列入 CBOM，报告保留原有优先级，并记录负责人、原因和到期日。有效豁免跳过风险门禁。过期后提示重新评审，并按常规规则参与门禁。`diff` 使用显式传入的策略文件。V0.4.0 起生成的 CBOM 支持按 `finding_id` 豁免，更早的 CBOM 可按路径和算法匹配。
+
+### 用自定义规则扫描内部 SDK
+
+在本地 `rules.yaml` 定义已评审的模式。规则匹配已屏蔽注释、经本地脱敏的代码，命中项进入同一套报告、CBOM、豁免和 diff 流程。同一路径、行号和算法同时命中时，优先保留内置扫描结果。规则文件位于目标内时，会自动排除在扫描覆盖统计之外。
+
+```yaml
+rules:
+  - id: corp-rsa-sign
+    languages: [python, go, javascript, typescript, java]
+    pattern: '\bcorp_crypto\.sign_rsa\s*\('
+    algorithm: RSA-2048
+    asset_type: algorithm
+    usage_hint: signature
+    library: corp_crypto
+    confidence: high
+```
+
+```sh
+rsa-auditor scan ./local-repo --output-dir ./audit-output --rules-file ./rules.yaml --strict-coverage
+```
+
+单份规则文件上限为 64 KiB、64 条规则和 8 层 YAML 嵌套。匹配使用时限。引号中的文本可用于匹配算法等参数，编写规则时请带上调用上下文。达到匹配数量上限或超时时，文件记为覆盖不完整，可由 `--strict-coverage` 阻断。
 
 ## CI/CD 门禁集成
 
 [GitHub Actions 工作流](.github/workflows/cbom-audit.yml) 定义了以下作业。
 
 - `test` 在 Windows 和 Ubuntu 分别使用 Python 3.11 和 3.12 运行完整测试。
-- `package` 构建并检查 wheel 与源码包，从独立环境安装 wheel，验证离线扫描、SARIF 导出、Schema 校验、报告和 diff。
+- `package` 构建并检查 wheel 与源码包，从独立环境安装 wheel，验证离线扫描、SARIF 导出、Schema 校验、报告、diff，并运行公开基准。
 - `cbom-audit` 离线扫描当前仓库，校验 CBOM，并在发现 P0 时阻断。若仓库包含 `.github/cbom-baseline/audited_findings.json`，还会启用基线回退检查。可以从 CI 产物下载报告和 SARIF。
 - `sarif-upload` 在手动运行工作流并启用 `upload_sarif` 时执行。只有该作业取得 `security-events: write`，用于把 `results.sarif` 上传到 GitHub Code Scanning。[GitHub SARIF 上传说明](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file)
 
@@ -188,6 +223,7 @@ rsa-auditor diff ./baseline/audited_findings.json ./audit-output/audited_finding
 | `0` | 扫描/校验/对比通过，未触发门禁阈值 |
 | `1` | 输入路径无效、参数冲突或 Schema 校验失败 |
 | `2` | 已正常写出完整报告，但命中 `--fail-on` 或 `--fail-on-regression` 阻断策略 |
+| `3` | 已写出完整报告，且 `--strict-coverage` 发现有受支持文件被跳过，或有目录不可读。风险门禁同时命中时优先返回 `2`，终端仍会提示覆盖率不足 |
 
 ## 可选模型审计
 

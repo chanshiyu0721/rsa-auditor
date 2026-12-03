@@ -10,7 +10,11 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from ..auditor.waivers import WaiverAnnotation, WaiverSet, utc_today
-from ..cbom.cyclonedx import occurrence_finding_property
+from ..cbom.cyclonedx import (
+    OCCURRENCE_FINGERPRINT_PREFIX,
+    occurrence_finding_property,
+    occurrence_fingerprint_property,
+)
 from ..cbom.validator import validate_cbom
 from ..pqc import is_classical_audit_asset, is_classical_public_key, is_pqc_algorithm
 from .markdown_report import AuditDocument, _escape, _waiver_text, safe_text
@@ -18,7 +22,7 @@ from .markdown_report import AuditDocument, _escape, _waiver_text, safe_text
 DocumentKind = Literal["cbom", "audit"]
 _TIERS = ("P0", "P1", "P2", "P3")
 _PUBLIC_KEY_PRIMITIVES = {"pke", "key-agree", "signature", "kem"}
-_CBOM_FINDING_ID = re.compile(r"[0-9a-f]{16}")
+_SHORT_ID = re.compile(r"[0-9a-f]{16}")
 
 
 def _display(text: str) -> str:
@@ -58,6 +62,7 @@ class _Entry:
     action: str | None = None
     regression_eligible: bool = False
     waiver: WaiverAnnotation | None = None
+    fingerprint: str | None = None
 
     def decision(self) -> dict[str, str | None]:
         return {"priority": self.priority, "action": self.action}
@@ -72,12 +77,16 @@ class _Entry:
             )
         else:
             row.update(self.decision())
+        if self.fingerprint is not None:
+            row["fingerprint"] = self.fingerprint
         if self.waiver is not None:
             row["waiver"] = self.waiver.model_dump(mode="json")
         return row
 
 
 _Snapshot = dict[_Identity, _Entry]
+_OccurrenceIds = dict[_Identity, set[str]]
+_FingerprintKey = tuple[str, str, str]
 
 
 def _document_kind(payload: object) -> DocumentKind:
@@ -91,7 +100,8 @@ def _document_kind(payload: object) -> DocumentKind:
 
 def _cbom_snapshot(payload: dict, waivers: WaiverSet | None, today: date) -> _Snapshot:
     snapshot: _Snapshot = {}
-    finding_ids: dict[_Identity, set[str]] = {}
+    finding_ids: _OccurrenceIds = {}
+    fingerprints: _OccurrenceIds = {}
     components = list(payload.get("components", []))
     if root_component := payload.get("metadata", {}).get("component"):
         components.append(root_component)
@@ -110,11 +120,13 @@ def _cbom_snapshot(payload: dict, waivers: WaiverSet | None, today: date) -> _Sn
             is_classical_public_key(name) or algorithm_properties.get("primitive") in _PUBLIC_KEY_PRIMITIVES
         )
         properties_by_name: dict[str, set[str]] = {}
-        if waivers is not None and waivers.by_id:
-            for prop in asset.get("properties", []):
-                value = prop.get("value")
-                if isinstance(value, str) and _CBOM_FINDING_ID.fullmatch(value):
-                    properties_by_name.setdefault(prop["name"], set()).add(value)
+        for prop in asset.get("properties", []):
+            value = prop.get("value")
+            valid = isinstance(value, str) and _SHORT_ID.fullmatch(value)
+            if prop["name"].startswith(OCCURRENCE_FINGERPRINT_PREFIX) and not valid:
+                raise ValueError("CBOM contains an invalid occurrence fingerprint")
+            if valid:
+                properties_by_name.setdefault(prop["name"], set()).add(value)
         occurrences = asset.get("evidence", {}).get("occurrences") or [{}]
         for evidence in occurrences:
             key = _Identity(
@@ -122,43 +134,39 @@ def _cbom_snapshot(payload: dict, waivers: WaiverSet | None, today: date) -> _Sn
                 evidence.get("symbol") or None,
             )
             if properties_by_name and key.location is not None and key.line is not None and key.symbol is not None:
-                name_key = occurrence_finding_property(key.location, key.line, key.symbol)
-                if ids := properties_by_name.get(name_key):
+                position = (key.location, key.line, key.symbol)
+                if ids := properties_by_name.get(occurrence_finding_property(*position)):
                     finding_ids.setdefault(key, set()).update(ids)
+                if ids := properties_by_name.get(occurrence_fingerprint_property(*position)):
+                    fingerprints.setdefault(key, set()).update(ids)
             previous = snapshot.get(key, _Entry())
             snapshot[key] = _Entry(
                 classical=previous.classical or classical,
                 pqc_or_hybrid=previous.pqc_or_hybrid or pqc_or_hybrid,
                 regression_eligible=previous.regression_eligible or classical_public_key,
             )
-    if waivers is not None:
-        for identity, entry in snapshot.items():
-            ids = finding_ids.get(identity, set())
-            annotation = waivers.match(
-                finding_id=next(iter(ids)) if len(ids) == 1 else None,
-                file_path=identity.location, algorithm=identity.name, today=today,
-            )
-            if annotation is not None:
-                snapshot[identity] = replace(entry, waiver=annotation)
+    for identity, values in fingerprints.items():
+        if len(values) > 1:
+            raise ValueError("CBOM contains conflicting fingerprints for the same occurrence")
+        snapshot[identity] = replace(snapshot[identity], fingerprint=next(iter(values)))
+    _apply_snapshot_waivers(snapshot, finding_ids, waivers, today)
     return snapshot
 
 
 def _audit_snapshot(document: AuditDocument, waivers: WaiverSet | None, today: date) -> _Snapshot:
     snapshot: _Snapshot = {}
+    finding_ids: _OccurrenceIds = {}
     for finding in document.findings:
         evidence = finding.evidence
         if evidence.end_line < evidence.start_line:
             raise ValueError("audit finding ends before its starting line")
         key = _Identity(evidence.asset_type, evidence.algorithm, evidence.file_path,
                         evidence.start_line, evidence.symbol_name)
-        annotation = waivers.match(
-            finding_id=finding.finding_id, file_path=evidence.file_path,
-            algorithm=evidence.algorithm, today=today,
-        ) if waivers is not None else None
+        finding_ids.setdefault(key, set()).add(finding.finding_id)
         entry = _Entry(
             priority=finding.hndl_risk_tier,
             action=finding.recommended_action,
-            waiver=annotation,
+            fingerprint=evidence.fingerprint,
             regression_eligible=(
                 finding.hndl_risk_tier in {"P0", "P1"}
                 and finding.is_production_code
@@ -172,11 +180,75 @@ def _audit_snapshot(document: AuditDocument, waivers: WaiverSet | None, today: d
         if previous is not None:
             if previous.decision() != entry.decision():
                 raise ValueError("audit contains conflicting decisions for the same occurrence")
-            if previous.waiver != entry.waiver:
-                raise ValueError("audit contains conflicting waiver matches for the same occurrence")
-            entry = replace(entry, regression_eligible=entry.regression_eligible or previous.regression_eligible)
+            if previous.fingerprint and entry.fingerprint and previous.fingerprint != entry.fingerprint:
+                raise ValueError("audit contains conflicting fingerprints for the same occurrence")
+            entry = replace(
+                entry,
+                fingerprint=entry.fingerprint or previous.fingerprint,
+                regression_eligible=entry.regression_eligible or previous.regression_eligible,
+            )
         snapshot[key] = entry
+    _apply_snapshot_waivers(snapshot, finding_ids, waivers, today)
     return snapshot
+
+
+def _fingerprint_key(identity: _Identity, entry: _Entry) -> _FingerprintKey | None:
+    # A certificate's evidence can appear on several generated CBOM assets.
+    if entry.fingerprint is not None:
+        return (identity.asset_type, identity.name, entry.fingerprint)
+    return None
+
+
+def _by_fingerprint(snapshot: _Snapshot) -> dict[_FingerprintKey, list[_Identity]]:
+    indexed: dict[_FingerprintKey, list[_Identity]] = {}
+    for identity, entry in snapshot.items():
+        if key := _fingerprint_key(identity, entry):
+            indexed.setdefault(key, []).append(identity)
+    return indexed
+
+
+def _apply_snapshot_waivers(
+    snapshot: _Snapshot, finding_ids: _OccurrenceIds, waivers: WaiverSet | None, today: date,
+) -> None:
+    if waivers is None:
+        return
+    positions: dict[str, set[tuple[str | None, int | None, str | None]]] = {}
+    for key, entry in snapshot.items():
+        if entry.fingerprint is not None:
+            positions.setdefault(entry.fingerprint, set()).add((key.location, key.line, key.symbol))
+    for identity, entry in snapshot.items():
+        ids = finding_ids.get(identity, set())
+        unique_fingerprint = entry.fingerprint is not None and len(positions[entry.fingerprint]) == 1
+        annotation = waivers.match(
+            finding_id=next(iter(ids)) if len(ids) == 1 else None,
+            file_path=identity.location, algorithm=identity.name, today=today,
+            fingerprint=entry.fingerprint if unique_fingerprint else None,
+        )
+        if annotation is not None:
+            snapshot[identity] = replace(entry, waiver=annotation)
+
+
+def _matched_occurrences(before: _Snapshot, after: _Snapshot) -> dict[_Identity, _Identity]:
+    previous_fingerprints, current_fingerprints = _by_fingerprint(before), _by_fingerprint(after)
+    matched = {}
+    for key in previous_fingerprints.keys() & current_fingerprints.keys():
+        previous, current = previous_fingerprints[key], current_fingerprints[key]
+        if (
+            len(previous) == len(current) == 1
+            and previous[0].location == current[0].location
+            and previous[0].symbol == current[0].symbol
+        ):
+            matched[previous[0]] = current[0]
+    used = set(matched.values())
+    for identity in before.keys() & after.keys():
+        if identity in matched or identity in used:
+            continue
+        previous, current = before[identity].fingerprint, after[identity].fingerprint
+        # Old reports can match by location. Equal, duplicated fingerprints
+        # may only be disambiguated by the same exact location.
+        if previous is None or current is None or previous == current:
+            matched[identity] = identity
+    return matched
 
 
 def _snapshot(kind: DocumentKind, payload: object, waivers: WaiverSet | None, today: date) -> _Snapshot:
@@ -243,6 +315,7 @@ def compare_documents(
         "added": [],
         "resolved": [],
         "persisting": [],
+        "relocated": [],
         "changed": [],
         "regressions": [],
     }
@@ -252,22 +325,28 @@ def compare_documents(
         result["waivers"] = {"active": active, "expired": expired}
     if expired:
         result["warnings"] = [f"{expired} 条当前资产的豁免已过期，需重新评审。"]
-    for key in sorted(before.keys() | after.keys(), key=_Identity.sort_key):
-        previous, entry = before.get(key), after.get(key)
-        if previous is None:
-            row = entry.as_dict(key, kind)
-            result["added"].append(row)
-            if entry.regression_eligible and not (entry.waiver is not None and entry.waiver.active):
-                result["regressions"].append(row)
-        elif entry is None:
-            result["resolved"].append(previous.as_dict(key, kind))
-        elif kind == "audit" and previous.decision() != entry.decision():
-            row = {**key.as_dict(), "before": previous.decision(), "after": entry.decision()}
-            if entry.waiver is not None:
-                row["waiver"] = entry.waiver.model_dump(mode="json")
-            result["changed"].append(row)
+    matched = _matched_occurrences(before, after)
+    for previous_identity in sorted(before, key=_Identity.sort_key):
+        previous = before[previous_identity]
+        identity = matched.get(previous_identity)
+        if identity is None:
+            result["resolved"].append(previous.as_dict(previous_identity, kind))
+            continue
+        entry = after[identity]
+        row = entry.as_dict(identity, kind)
+        if identity != previous_identity:
+            row["relocation"] = {"before": previous_identity.as_dict(), "after": identity.as_dict()}
+            result["relocated"].append(row)
+        if kind == "audit" and previous.decision() != entry.decision():
+            result["changed"].append({**row, "before": previous.decision(), "after": entry.decision()})
         else:
-            result["persisting"].append(entry.as_dict(key, kind))
+            result["persisting"].append(row)
+    for identity in sorted(after.keys() - set(matched.values()), key=_Identity.sort_key):
+        entry = after[identity]
+        row = entry.as_dict(identity, kind)
+        result["added"].append(row)
+        if entry.regression_eligible and not (entry.waiver is not None and entry.waiver.active):
+            result["regressions"].append(row)
     return result
 
 
@@ -312,6 +391,7 @@ def render_diff_markdown(result: dict[str, Any]) -> str:
     sections = [
         ("added", "新增"), ("resolved", "已消除"),
         ("persisting", "持续且未变化" if kind == "audit" else "持续"),
+        ("relocated", "位置迁移"),
     ]
     if kind == "audit":
         sections.append(("changed", "优先级或建议变化"))
@@ -322,7 +402,10 @@ def render_diff_markdown(result: dict[str, Any]) -> str:
         if not rows:
             lines.append("无。")
         for row in rows:
-            identity = f"{_escape(row['name'])} · {_escape(row['asset_type'])} · {_location(row)}"
+            location = _location(row)
+            if relocation := row.get("relocation"):
+                location = f"{_location(relocation['before'])} → {location}"
+            identity = f"{_escape(row['name'])} · {_escape(row['asset_type'])} · {location}"
             if bucket == "changed":
                 lines.append(
                     f"- {identity} · {row['before']['priority']} / {row['before']['action']} "

@@ -1,5 +1,6 @@
 include README.zh-CN.md SECURITY.md
 recursive-include tests *.py
 recursive-include tests/fixtures *.go *.mod *.conf *.cpp *.java *.txt *.js *.mjs *.cjs *.ts *.mts *.cts *.json
+recursive-include benchmarks *.py *.go *.java *.c *.cpp *.h *.js *.mjs *.cjs *.ts *.mts *.cts *.conf *.yml *.yaml *.crt *.pem *.der *.json *.md
 
 global-exclude *.py[cod] .coverage .env .env.* *.env

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -21,8 +21,10 @@ _MAX_BYTES = 256 * 1024
 _MAX_ENTRIES = 1_000
 _MAX_NODES = 16_000
 _MAX_DEPTH = 8
-_ALLOWED_FIELDS = {"finding_id", "file_path", "algorithm", "reason", "owner", "expires"}
+_ALLOWED_FIELDS = {"finding_id", "fingerprint", "file_path", "algorithm", "reason", "owner", "expires"}
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_FINGERPRINT = re.compile(r"[0-9a-f]{16}")
+_URI_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
 def utc_today() -> date:
@@ -75,6 +77,7 @@ class WaiverAnnotation(BaseModel):
 class WaiverSet:
     by_id: dict[str, WaiverAnnotation]
     by_occurrence: dict[tuple[str, str], WaiverAnnotation]
+    by_fingerprint: dict[str, WaiverAnnotation] = field(default_factory=dict)
 
     def match(
         self,
@@ -83,8 +86,11 @@ class WaiverSet:
         file_path: str | None,
         algorithm: str,
         today: date,
+        fingerprint: str | None = None,
     ) -> WaiverAnnotation | None:
-        entry = self.by_id.get(finding_id) if finding_id is not None else None
+        entry = self.by_fingerprint.get(fingerprint) if fingerprint is not None else None
+        if entry is None and finding_id is not None:
+            entry = self.by_id.get(finding_id)
         if entry is None and file_path is not None:
             entry = self.by_occurrence.get((file_path, algorithm))
         return entry.on(today) if entry is not None else None
@@ -138,7 +144,8 @@ def _relative_path(value: str) -> bool:
     path = PurePosixPath(value)
     return bool(
         path.parts and "\\" not in value and ".." not in path.parts
-        and not path.is_absolute() and not PureWindowsPath(value).drive and value == path.as_posix()
+        and not path.is_absolute() and not PureWindowsPath(value).drive
+        and not _URI_SCHEME.match(value) and value == path.as_posix()
     )
 
 
@@ -163,6 +170,7 @@ def read_waivers(path: Path) -> WaiverSet:
 
     by_id: dict[str, WaiverAnnotation] = {}
     by_occurrence: dict[tuple[str, str], WaiverAnnotation] = {}
+    by_fingerprint: dict[str, WaiverAnnotation] = {}
     for number, entry in enumerate(policy, 1):
         error = f"waiver entry {number}"
         if not isinstance(entry, dict) or entry.keys() - _ALLOWED_FIELDS:
@@ -174,7 +182,16 @@ def read_waivers(path: Path) -> WaiverSet:
         except ValidationError:
             raise ValueError(f"{error} requires owner, reason and an expiry in YYYY-MM-DD format") from None
 
-        if "finding_id" in entry:
+        if "fingerprint" in entry:
+            value = entry["fingerprint"]
+            if {"finding_id", "file_path", "algorithm"} & entry.keys():
+                raise ValueError(f"{error} must use exactly one finding selector")
+            if not isinstance(value, str) or not _FINGERPRINT.fullmatch(value):
+                raise ValueError(f"{error} requires a fingerprint with 16 lowercase hexadecimal digits")
+            if value in by_fingerprint:
+                raise ValueError(f"{error} duplicates an earlier fingerprint selector")
+            by_fingerprint[value] = annotation
+        elif "finding_id" in entry:
             finding_id = entry["finding_id"]
             if {"file_path", "algorithm"} & entry.keys() or not _selector_text(finding_id):
                 raise ValueError(f"{error} must use exactly one finding selector")
@@ -189,7 +206,7 @@ def read_waivers(path: Path) -> WaiverSet:
             if key in by_occurrence:
                 raise ValueError(f"{error} duplicates an earlier occurrence selector")
             by_occurrence[key] = annotation
-    return WaiverSet(by_id, by_occurrence)
+    return WaiverSet(by_id, by_occurrence, by_fingerprint)
 
 
 def apply_waivers(
@@ -204,6 +221,7 @@ def apply_waivers(
             file_path=item.evidence.file_path,
             algorithm=item.evidence.algorithm,
             today=as_of,
+            fingerprint=item.evidence.fingerprint,
         )
         findings.append(item.model_copy(update={"waiver": annotation}))
     previous_expired = sum(item.waiver is not None and not item.waiver.active for item in document.findings)

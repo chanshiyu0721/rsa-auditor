@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rsa-auditor"
-version = "0.4.0"
+version = "0.5.0"
 description = "Read-only cryptographic asset inventory and migration assessment"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,7 @@ dependencies = [
     "jsonschema[format]>=4.23",
     "pydantic>=2.7,<3",
     "PyYAML>=6",
+    "regex>=2024.11.6",
     "rich>=13.7",
     "typer>=0.12",
 ]
@@ -22,7 +23,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/chanshiyu0721/rsa-auditor"
 Repository = "https://github.com/chanshiyu0721/rsa-auditor"
-Issues = "https://github.com/chanshiyu0721/rsa-auditor"
+Issues = "https://github.com/chanshiyu0721/rsa-auditor/issues"
 
 [project.optional-dependencies]
 parsers = [

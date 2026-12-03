@@ -82,7 +82,7 @@ class GoScanner(BaseScanner):
         parsed = c_like_source(source, "go")
         masked = code_only(parsed.text)
         imports = _imports(parsed.text, masked)
-        result = ScanResult(parser_mode=parsed.mode)
+        result = ScanResult(parser_mode=parsed.mode, parse_failed=parsed.parse_failed)
         common = {"scanner": "go_scanner", "language": "go"}
         usage = self._usage_evidence(parsed, masked, imports)
         if package := _PACKAGE.search(masked):

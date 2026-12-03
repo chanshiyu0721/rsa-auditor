@@ -120,7 +120,7 @@ class _JavaScriptEvidence:
         self.scope_ends: list[int] = []
         self.declaration_names: set[int] = set()
         self.calls: list[tuple[int, _Binding | None]] = []
-        self.result = ScanResult(parser_mode=parsed.mode)
+        self.result = ScanResult(parser_mode=parsed.mode, parse_failed=parsed.parse_failed)
 
     def _text(self, index: int) -> str:
         return self.tokens[index].text if 0 <= index < len(self.tokens) else ""

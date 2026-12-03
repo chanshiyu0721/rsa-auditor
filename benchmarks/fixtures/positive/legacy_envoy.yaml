@@ -1,0 +1,4 @@
+tls_params:
+  ecdh_curves:
+    - P-384
+  tls_minimum_protocol_version: TLSv1_2

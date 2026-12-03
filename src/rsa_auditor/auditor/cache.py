@@ -12,6 +12,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .schemas import Action, AuditedFinding, CryptoRole, ProtocolBoundary, RiskTier
 
 
+CACHE_FILENAME = "audit_cache.json"
+
+
 class ModelDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -49,7 +52,7 @@ class AuditCache:
     def _read(self) -> dict[str, ModelDecision]:
         if self.directory is None or not _safe_entry(self.directory, directory=True):
             return {}
-        path = self.directory / "audit_cache.json"
+        path = self.directory / CACHE_FILENAME
         if not _safe_entry(path, directory=False):
             return {}
         try:
@@ -82,7 +85,7 @@ class AuditCache:
         self.directory.mkdir(parents=True, exist_ok=True)
         if not _safe_entry(self.directory, directory=True):
             raise OSError("Cache directory is not a regular directory")
-        path = self.directory / "audit_cache.json"
+        path = self.directory / CACHE_FILENAME
         if os.path.lexists(path) and not _safe_entry(path, directory=False):
             raise OSError("Cache entry is not a regular file")
         # Read again before replacing in case another run completed meanwhile.

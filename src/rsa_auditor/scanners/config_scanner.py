@@ -223,8 +223,10 @@ class ConfigScanner(BaseScanner):
                         ))
         except _YamlInspectionLimit:
             result.warnings.append(f"{source.relative}: YAML inspection limit reached")
+            result.parse_failed = True
         except (yaml.YAMLError, RecursionError):
             result.warnings.append(f"{source.relative}: YAML parse failed")
+            result.parse_failed = True
         return result
 
 

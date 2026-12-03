@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 AssetType = Literal["algorithm", "certificate", "protocol", "related-crypto-material"]
 Confidence = Literal["high", "medium", "low"]
 LineNumber = Annotated[int, Field(ge=1)]
+Fingerprint = Annotated[str, Field(pattern=r"^[0-9a-f]{16}$")]
 
 
 class CertificateDetails(BaseModel):
@@ -35,6 +36,7 @@ class RawFinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     finding_id: str = Field(pattern=r"^[0-9a-f]{16}$")
+    fingerprint: Fingerprint | None = None
     scanner: str
     language: str
     file_path: str
@@ -100,7 +102,11 @@ class ScanSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_name: str
-    files_scanned: int = Field(ge=0)
+    files_discovered: int = Field(default=0, ge=0)
+    files_scanned: int = Field(default=0, ge=0)
+    files_skipped: int = Field(default=0, ge=0)
+    skipped_files: list[str] = Field(default_factory=list)
+    unreadable_directories: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     semgrep_skipped: bool = True
     parser_modes: dict[str, int] = Field(default_factory=dict)

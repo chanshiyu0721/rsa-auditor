@@ -96,12 +96,14 @@ class CertificateScanner:
                     result.findings.append(self._certificate(relative, line, end_line, certificate))
                 except (ValueError, UnsupportedAlgorithm):
                     result.warnings.append(f"{relative}:{line}: X.509 certificate parse failed")
+                    result.parse_failed = True
         elif not private_lines:
             try:
                 certificate = x509.load_der_x509_certificate(data)
                 result.findings.append(self._certificate(relative, 1, 1, certificate))
             except (ValueError, UnsupportedAlgorithm):
                 result.warnings.append(f"{relative}: no readable local X.509 certificate")
+                result.parse_failed = True
         return result
 
     @staticmethod

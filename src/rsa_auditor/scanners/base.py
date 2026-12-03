@@ -83,6 +83,8 @@ class ScanResult:
     findings: list[RawFinding] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     parser_mode: str | None = None
+    parse_failed: bool = False
+    statement_features: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class BaseScanner(ABC):
@@ -129,6 +131,7 @@ class CLikeSource:
     text: str
     mode: str
     tree: object | None = None
+    parse_failed: bool = False
 
     def _node(self, offset: int):
         byte_offset = len(self.source.text[:offset].encode("utf-8"))
@@ -212,7 +215,7 @@ def c_like_source(source: Source, language_name: str) -> CLikeSource:
                     stack.extend(reversed(node.named_children))
             chunks.append(encoded[last:].decode("utf-8"))
             return CLikeSource(source, "".join(chunks), "tree_sitter", tree)
-    return CLikeSource(source, strip_c_comments(source.text), "regex_fallback")
+    return CLikeSource(source, strip_c_comments(source.text), "regex_fallback", parse_failed=parser is not None)
 
 
 _CURVES = {

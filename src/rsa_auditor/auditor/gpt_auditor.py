@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,6 +227,7 @@ def _structured(
     baselines: Sequence[AuditedFinding],
     api_mode: ResolvedApiMode,
     deepseek: bool,
+    on_request: Callable[[], None] | None,
 ) -> _Result:
     user_message = {"role": "user", "content": json.dumps(data, ensure_ascii=False)}
     if api_mode == "chat_completions":
@@ -241,6 +242,8 @@ def _structured(
                     chat_options = {"extra_body": {"thinking": {"type": "disabled"}}}
                 else:
                     chat_options = {"reasoning_effort": "low"}
+            if on_request is not None:
+                on_request()
             response = client.chat.completions.create(
                 model=model,
                 messages=[{"role": "system", "content": prompt + reminder}, user_message],
@@ -256,6 +259,8 @@ def _structured(
 
     if api_mode != "responses":
         raise ValueError("Unsupported LLM API mode")
+    if on_request is not None:
+        on_request()
     response = client.responses.parse(
         model=model,
         input=[{"role": "system", "content": system}, user_message],
@@ -270,7 +275,7 @@ def _structured(
 
 def _fast_screen(
     evidence: Sequence[_Evidence], client: object, settings: Settings, cache: AuditCache,
-    api_mode: ResolvedApiMode,
+    api_mode: ResolvedApiMode, on_request: Callable[[], None] | None,
 ) -> tuple[dict[str, AuditedFinding], dict[str, str]]:
     candidates = [item for item in evidence if item.raw.is_test_path or item.raw.confidence == "low"]
     results = {}
@@ -291,7 +296,7 @@ def _fast_screen(
             response = _structured(
                 client, settings.fast_model, FAST_SYSTEM, [item.payload for _, item in batch], FastBatch,
                 baselines=[item.baseline for _, item in batch],
-                api_mode=api_mode, deepseek=settings.is_deepseek_endpoint,
+                api_mode=api_mode, deepseek=settings.is_deepseek_endpoint, on_request=on_request,
             )
         except _InvalidModelOutput as error:
             if api_mode != "chat_completions":
@@ -308,10 +313,11 @@ def _fast_screen(
 
 
 def _audit_with_model(
-    evidence: Sequence[_Evidence], client: object, settings: Settings, cache: AuditCache
+    evidence: Sequence[_Evidence], client: object, settings: Settings, cache: AuditCache,
+    on_request: Callable[[], None] | None,
 ) -> tuple[list[AuditedFinding], Counter[str]]:
     api_mode = settings.resolved_api_mode
-    fast, fallbacks = _fast_screen(evidence, client, settings, cache, api_mode)
+    fast, fallbacks = _fast_screen(evidence, client, settings, cache, api_mode, on_request)
     results = []
     for item in evidence:
         baseline = item.baseline
@@ -331,7 +337,7 @@ def _audit_with_model(
                 suggested = _structured(
                     client, settings.deep_model, DEEP_SYSTEM, item.payload, AuditedFinding,
                     baselines=[baseline],
-                    api_mode=api_mode, deepseek=settings.is_deepseek_endpoint,
+                    api_mode=api_mode, deepseek=settings.is_deepseek_endpoint, on_request=on_request,
                 )
             except _InvalidModelOutput as error:
                 if api_mode != "chat_completions":
@@ -353,7 +359,9 @@ def audit_findings(
     use_llm: bool = False,
     cache_dir: Path | None = None,
     client: object | None = None,
+    on_request: Callable[[], None] | None = None,
 ) -> AuditResult:
+    """Audit findings and optionally observe each provider request attempt, including repairs."""
     evidence = [_evidence(finding) for finding in findings]
     baseline = [item.baseline for item in evidence]
     redacted_count = sum(item.redacted_count for item in evidence)
@@ -380,7 +388,7 @@ def audit_findings(
                         max_retries=0,
                     )
                     cleanup.callback(client.close)
-                results, fallback_reasons = _audit_with_model(evidence, client, settings, cache)
+                results, fallback_reasons = _audit_with_model(evidence, client, settings, cache, on_request)
         except ImportError:
             failure = "未安装可选 OpenAI SDK，已采用本地规则。"
         except Exception as error:

@@ -1,0 +1,3 @@
+business:
+  product_code: RSA-2048
+  hint: 'Plain document metadata. No TLS or cryptographic field.'
