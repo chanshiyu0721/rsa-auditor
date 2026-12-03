@@ -1,0 +1,33 @@
+# Local environments and Python build/test artifacts
+.venv/
+.pytest_cache/
+.rsa_auditor_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage
+build/
+dist/
+
+# Local environment credentials
+.env
+.env.*
+*.env
+!.env.example
+
+# Generated scan and comparison output
+/demo-output/
+/audit-output/
+cbom.json
+audited_findings.json
+audit_report.md
+cbom-diff.json
+cbom-diff.md
+
+# Optional versioned CI baseline
+!/.github/cbom-baseline/audited_findings.json
+
+# Internal project drafts
+/项目技术规格文档.md
+/项目评估与GPT实践路径.md
+/GPT代码构建提示词.md
