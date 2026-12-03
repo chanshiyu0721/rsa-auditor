@@ -69,7 +69,7 @@ jobs:
           python -m build
           python -m twine check --strict dist/*
 
-      - name: Verify source distribution includes the test inputs
+      - name: Verify source distribution includes test and benchmark inputs
         shell: bash
         run: |
           python - <<'PY'
@@ -81,6 +81,7 @@ jobs:
               files = {member.name.partition("/")[2] for member in sdist if member.isfile()}
           expected = {"tests/conftest.py"}
           expected.update(path.as_posix() for path in Path("tests/fixtures").rglob("*") if path.is_file())
+          expected.update(path.as_posix() for path in Path("benchmarks").rglob("*") if path.is_file())
           if missing := sorted(expected - files):
               raise SystemExit("Missing source distribution test inputs: " + ", ".join(missing))
           PY
@@ -100,6 +101,7 @@ jobs:
           cmp "${REPORTS}/audit_report.md" "${REPORTS}/rerendered.md"
           "${VENV}/bin/rsa-auditor" diff "${REPORTS}/cbom.json" "${REPORTS}/cbom.json" \
             --output "${REPORTS}/diff.md" --json-output "${REPORTS}/diff.json" --fail-on-regression
+          "${VENV}/bin/python" "${GITHUB_WORKSPACE}/benchmarks/run_benchmark.py"
 
   cbom-audit:
     name: Read-Only CBOM Audit Gate
