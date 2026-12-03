@@ -1,5 +1,6 @@
 # rsa-auditor
-
+[![CBOM & PQC Audit](https://github.com/chanshiyu0721/rsa-auditor/actions/workflows/cbom-audit.yml/badge.svg?branch=main)](https://github.com/chanshiyu0721/rsa-auditor/actions/workflows/cbom-audit.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 只读密码学清单（CBOM）自动化扫描与后量子密码（PQC）迁移评估工具。面向多语言代码库、网关配置、依赖清单与本地 X.509 证书执行**零修改静态审计**，输出通过官方 Schema 校验的 **CycloneDX 1.6 CBOM**、HNDL 风险分层结论、双快照对比报告及人工迁移核对清单。
 
 ## 核心能力与定位
