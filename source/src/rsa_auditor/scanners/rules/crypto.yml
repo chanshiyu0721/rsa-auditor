@@ -1,0 +1,11 @@
+rules:
+  - id: rsa-auditor-python-rsa
+    languages: [python]
+    severity: INFO
+    message: RSA private-key generation API
+    pattern: cryptography.hazmat.primitives.asymmetric.rsa.generate_private_key(...)
+  - id: rsa-auditor-go-rsa-sign
+    languages: [go]
+    severity: INFO
+    message: RSA PKCS#1 v1.5 signing
+    pattern: rsa.SignPKCS1v15(...)

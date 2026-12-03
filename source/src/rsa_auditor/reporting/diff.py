@@ -1,0 +1,286 @@
+"""Compare validated CBOM or audit snapshots without contacting a model."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Literal
+
+from pydantic import ValidationError
+
+from ..cbom.validator import validate_cbom
+from ..pqc import is_classical_audit_asset, is_classical_public_key, is_pqc_algorithm
+from .markdown_report import AuditDocument, _escape, safe_text
+
+DocumentKind = Literal["cbom", "audit"]
+_TIERS = ("P0", "P1", "P2", "P3")
+_PUBLIC_KEY_PRIMITIVES = {"pke", "key-agree", "signature", "kem"}
+
+
+def _display(text: str) -> str:
+    # Make imported evidence safe for both JSON and Markdown/terminal output.
+    return "".join(char if char.isprintable() else " " for char in safe_text(text))
+
+
+@dataclass(frozen=True, slots=True)
+class _Identity:
+    asset_type: str
+    name: str
+    location: str | None
+    line: int | None
+    symbol: str | None
+
+    def sort_key(self) -> tuple[str, str, str, int, str]:
+        return (
+            self.asset_type, self.name, self.location or "",
+            -1 if self.line is None else self.line, self.symbol or "",
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "asset_type": _display(self.asset_type),
+            "name": _display(self.name),
+            "location": _display(self.location) if self.location is not None else None,
+            "line": self.line,
+            "symbol": _display(self.symbol) if self.symbol is not None else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    classical: bool = False
+    pqc_or_hybrid: bool = False
+    priority: str | None = None
+    action: str | None = None
+    regression_eligible: bool = False
+
+    def decision(self) -> dict[str, str | None]:
+        return {"priority": self.priority, "action": self.action}
+
+    def as_dict(self, identity: _Identity, kind: DocumentKind) -> dict[str, Any]:
+        row = identity.as_dict()
+        if kind == "cbom":
+            row.update(
+                classical_level_zero=self.classical,
+                classical_public_key=self.regression_eligible,
+                pqc_or_hybrid=self.pqc_or_hybrid,
+            )
+        else:
+            row.update(self.decision())
+        return row
+
+
+_Snapshot = dict[_Identity, _Entry]
+
+
+def _document_kind(payload: object) -> DocumentKind:
+    if isinstance(payload, dict):
+        if "bomFormat" in payload or "specVersion" in payload:
+            return "cbom"
+        if "findings" in payload or "summary" in payload or "mode" in payload:
+            return "audit"
+    raise ValueError("expected a CycloneDX 1.6 CBOM or an audited_findings.json document")
+
+
+def _cbom_snapshot(payload: dict) -> _Snapshot:
+    snapshot: _Snapshot = {}
+    components = list(payload.get("components", []))
+    if root_component := payload.get("metadata", {}).get("component"):
+        components.append(root_component)
+    while components:
+        asset = components.pop()
+        components.extend(asset.get("components", []))
+        if asset["type"] != "cryptographic-asset":
+            continue
+        name = asset["name"]
+        properties = asset["cryptoProperties"]
+        asset_type = properties["assetType"]
+        algorithm_properties = properties.get("algorithmProperties", {})
+        classical = asset_type == "algorithm" and algorithm_properties.get("nistQuantumSecurityLevel") == 0
+        pqc_or_hybrid = asset_type == "algorithm" and is_pqc_algorithm(name)
+        classical_public_key = classical and not pqc_or_hybrid and (
+            is_classical_public_key(name) or algorithm_properties.get("primitive") in _PUBLIC_KEY_PRIMITIVES
+        )
+        occurrences = asset.get("evidence", {}).get("occurrences") or [{}]
+        for evidence in occurrences:
+            key = _Identity(
+                asset_type, name, evidence.get("location") or None, evidence.get("line"),
+                evidence.get("symbol") or None,
+            )
+            previous = snapshot.get(key, _Entry())
+            snapshot[key] = _Entry(
+                classical=previous.classical or classical,
+                pqc_or_hybrid=previous.pqc_or_hybrid or pqc_or_hybrid,
+                regression_eligible=previous.regression_eligible or classical_public_key,
+            )
+    return snapshot
+
+
+def _audit_snapshot(document: AuditDocument) -> _Snapshot:
+    snapshot: _Snapshot = {}
+    for finding in document.findings:
+        evidence = finding.evidence
+        if evidence.end_line < evidence.start_line:
+            raise ValueError("audit finding ends before its starting line")
+        key = _Identity(evidence.asset_type, evidence.algorithm, evidence.file_path,
+                        evidence.start_line, evidence.symbol_name)
+        entry = _Entry(
+            priority=finding.hndl_risk_tier,
+            action=finding.recommended_action,
+            regression_eligible=(
+                finding.hndl_risk_tier in {"P0", "P1"}
+                and finding.is_production_code
+                and not finding.is_false_positive
+                and finding.protocol_boundary != "test_or_mock"
+                and finding.recommended_action != "IgnoreTestOrMock"
+                and is_classical_audit_asset(evidence.algorithm, finding.crypto_role)
+            ),
+        )
+        previous = snapshot.get(key)
+        if previous is not None:
+            if previous.decision() != entry.decision():
+                raise ValueError("audit contains conflicting decisions for the same occurrence")
+            entry = replace(entry, regression_eligible=entry.regression_eligible or previous.regression_eligible)
+        snapshot[key] = entry
+    return snapshot
+
+
+def _snapshot(kind: DocumentKind, payload: object) -> _Snapshot:
+    if kind == "cbom":
+        if errors := validate_cbom(payload):
+            raise ValueError("\n".join(errors))
+        return _cbom_snapshot(payload)
+    try:
+        document = AuditDocument.model_validate(payload, strict=True)
+    except ValidationError as error:
+        locations = [
+            "/".join(_display(str(part)) for part in issue["loc"]) or "/"
+            for issue in error.errors(include_input=False)
+        ]
+        raise ValueError(f"invalid audit document at {', '.join(locations)}") from None
+    return _audit_snapshot(document)
+
+
+def _counts(kind: DocumentKind, snapshot: _Snapshot) -> dict[str, int]:
+    if kind == "audit":
+        return {
+            "findings": len(snapshot),
+            **{tier: sum(item.priority == tier for item in snapshot.values()) for tier in _TIERS},
+        }
+    assets = {(key.asset_type, key.name) for key in snapshot}
+    classical = [(key.asset_type, key.name) for key, entry in snapshot.items() if entry.classical]
+    pqc = [(key.asset_type, key.name) for key, entry in snapshot.items() if entry.pqc_or_hybrid]
+    return {
+        "assets": len(assets),
+        "occurrences": len(snapshot),
+        "classical_assets": len(set(classical)),
+        "classical_occurrences": len(classical),
+        "pqc_or_hybrid_assets": len(set(pqc)),
+        "pqc_or_hybrid_occurrences": len(pqc),
+    }
+
+
+def compare_documents(baseline: object, current: object) -> dict[str, Any]:
+    """Validate both inputs and return a diff with disjoint audit change buckets."""
+    snapshots: list[_Snapshot] = []
+    kinds: list[DocumentKind] = []
+    for label, payload in (("baseline", baseline), ("current", current)):
+        try:
+            kind = _document_kind(payload)
+            snapshots.append(_snapshot(kind, payload))
+            kinds.append(kind)
+        except ValueError as error:
+            raise ValueError(f"{label}: {error}") from None
+    if kinds[0] != kinds[1]:
+        raise ValueError("baseline and current must be the same document type")
+    kind = kinds[0]
+    before, after = snapshots
+    before_counts, after_counts = _counts(kind, before), _counts(kind, after)
+    result: dict[str, Any] = {
+        "kind": kind,
+        "summary": {
+            "baseline": before_counts,
+            "current": after_counts,
+            "delta": {key: after_counts[key] - value for key, value in before_counts.items()},
+        },
+        "added": [],
+        "resolved": [],
+        "persisting": [],
+        "changed": [],
+        "regressions": [],
+    }
+    for key in sorted(before.keys() | after.keys(), key=_Identity.sort_key):
+        previous, entry = before.get(key), after.get(key)
+        if previous is None:
+            row = entry.as_dict(key, kind)
+            result["added"].append(row)
+            if entry.regression_eligible:
+                result["regressions"].append(row)
+        elif entry is None:
+            result["resolved"].append(previous.as_dict(key, kind))
+        elif kind == "audit" and previous.decision() != entry.decision():
+            result["changed"].append({
+                **key.as_dict(), "before": previous.decision(), "after": entry.decision(),
+            })
+        else:
+            result["persisting"].append(entry.as_dict(key, kind))
+    return result
+
+
+_COUNT_LABELS = {
+    "assets": "密码资产",
+    "occurrences": "资产位置",
+    "classical_assets": "经典算法资产（等级 0）",
+    "classical_occurrences": "经典算法位置（等级 0）",
+    "pqc_or_hybrid_assets": "PQC 或混合资产",
+    "pqc_or_hybrid_occurrences": "PQC 或混合位置",
+    "findings": "审查发现",
+}
+
+
+def _location(row: dict[str, Any]) -> str:
+    location = _escape(row["location"]) if row["location"] is not None else "位置未知"
+    if row["line"] is not None:
+        location += f":{row['line']}"
+    if row["symbol"] is not None:
+        location += f" · {_escape(row['symbol'])}"
+    return location
+
+
+def render_diff_markdown(result: dict[str, Any]) -> str:
+    """Render only sanitized evidence and decisions from the compact diff result."""
+    kind = result["kind"]
+    summary = result["summary"]
+    lines = [
+        "# 密码学资产变化报告", "",
+        f"文件类型：{'CycloneDX 1.6 CBOM' if kind == 'cbom' else '审查发现'}", "",
+        "| 指标 | 基线 | 当前 | 净变化 |", "| --- | ---: | ---: | ---: |",
+    ]
+    lines.extend(
+        f"| {_COUNT_LABELS.get(name, name)} | {count} | {summary['current'][name]} "
+        f"| {summary['delta'][name]:+d} |"
+        for name, count in summary["baseline"].items()
+    )
+    sections = [
+        ("added", "新增"), ("resolved", "已消除"),
+        ("persisting", "持续且未变化" if kind == "audit" else "持续"),
+    ]
+    if kind == "audit":
+        sections.append(("changed", "优先级或建议变化"))
+    sections.append(("regressions", "命中回归规则"))
+    for bucket, label in sections:
+        rows = result[bucket]
+        lines.extend(["", f"## {label}（{len(rows)}）", ""])
+        if not rows:
+            lines.append("无。")
+        for row in rows:
+            identity = f"{_escape(row['name'])} · {_escape(row['asset_type'])} · {_location(row)}"
+            if bucket == "changed":
+                lines.append(
+                    f"- {identity} · {row['before']['priority']} / {row['before']['action']} "
+                    f"→ {row['after']['priority']} / {row['after']['action']}"
+                )
+            elif kind == "audit":
+                lines.append(f"- {identity} · {row['priority']} / {row['action']}")
+            else:
+                lines.append(f"- {identity}")
+    return "\n".join(lines) + "\n"

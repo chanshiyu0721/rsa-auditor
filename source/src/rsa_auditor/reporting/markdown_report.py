@@ -1,0 +1,202 @@
+"""Build a sanitized, portable audit document and its Markdown representation."""
+
+from collections import Counter
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..auditor.schemas import AuditedFinding, AuditMode
+from ..models import Confidence, LineNumber, RawFinding, ScanSummary
+from ..pqc import is_classical_audit_asset, is_pqc_algorithm
+from ..security.redactor import redact_text
+
+
+def safe_text(value: str) -> str:
+    return redact_text(value).text
+
+
+class FindingEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file_path: str
+    start_line: LineNumber
+    end_line: LineNumber
+    scanner: str
+    language: str
+    symbol_name: str
+    asset_type: str
+    algorithm: str
+    usage_hint: str
+    confidence: Confidence
+    library: str | None = None
+    library_version: str | None = None
+    key_size: int | None = None
+    curve: str | None = None
+
+    @classmethod
+    def from_finding(cls, finding: RawFinding) -> "FindingEvidence":
+        fields = {name: getattr(finding, name) for name in cls.model_fields}
+        return cls.model_validate({
+            name: safe_text(value) if isinstance(value, str) else value
+            for name, value in fields.items()
+        })
+
+
+class ReportFinding(AuditedFinding):
+    evidence: FindingEvidence
+
+
+class AuditDocument(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: AuditMode
+    summary: ScanSummary
+    cbom_component_count: int = Field(ge=0)
+    redacted_count: int = Field(ge=0)
+    warnings: list[str] = Field(default_factory=list)
+    findings: list[ReportFinding]
+
+
+def build_audit_document(
+    raw: list[RawFinding],
+    decisions: list[AuditedFinding],
+    summary: ScanSummary,
+    *,
+    mode: AuditMode,
+    cbom_component_count: int,
+    redacted_count: int,
+    warnings: list[str],
+) -> AuditDocument:
+    by_id = {decision.finding_id: decision for decision in decisions}
+    if set(by_id) != {finding.finding_id for finding in raw}:
+        raise ValueError("audit decisions do not cover the scan evidence")
+    entries = []
+    for finding in raw:
+        fields = by_id[finding.finding_id].model_dump()
+        for field in ("rationale", "migration_notes"):
+            fields[field] = safe_text(fields[field])
+        entries.append(ReportFinding(**fields, evidence=FindingEvidence.from_finding(finding)))
+
+    safe_summary = summary.model_copy(update={
+        "target_name": safe_text(summary.target_name),
+        "warnings": [safe_text(warning) for warning in summary.warnings],
+        "dependencies": [
+            dependency.model_copy(update={
+                field: safe_text(value)
+                for field, value in dependency.model_dump().items()
+                if isinstance(value, str)
+            })
+            for dependency in summary.dependencies
+        ],
+    })
+    return AuditDocument(
+        mode=mode,
+        summary=safe_summary,
+        cbom_component_count=cbom_component_count,
+        redacted_count=redacted_count,
+        warnings=[safe_text(warning) for warning in warnings],
+        findings=entries,
+    )
+
+
+def _escape(text: object) -> str:
+    value = " ".join(safe_text(str(text)).split())
+    value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for char in "\\`*_{}[]!#|~":
+        value = value.replace(char, "\\" + char)
+    return value
+
+
+def _reference_url(url: str) -> str:
+    if any(char.isspace() or char in '<>"\\' for char in url):
+        return ""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ""
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return ""
+    return url
+
+
+def render_markdown(document: AuditDocument) -> str:
+    """Render only selected evidence fields, never source snippets."""
+    tiers = ("P0", "P1", "P2", "P3")
+    counts = Counter(item.hndl_risk_tier for item in document.findings)
+    actions = Counter(item.recommended_action for item in document.findings)
+    classical = pqc = ignored_tests = 0
+    for item in document.findings:
+        if item.protocol_boundary == "test_or_mock":
+            ignored_tests += 1
+        elif item.is_production_code and not item.is_false_positive:
+            if is_pqc_algorithm(item.evidence.algorithm):
+                pqc += 1
+            elif is_classical_audit_asset(item.evidence.algorithm, item.crypto_role):
+                classical += 1
+    summary = document.summary
+    lines = [
+        "# 密码学资产审查报告", "",
+        f"- 目标：{_escape(summary.target_name)}",
+        f"- 审查模式：{_escape(document.mode)}",
+        f"- 扫描文件：{summary.files_scanned}；CBOM 组件：{document.cbom_component_count}"
+        f"；审查发现：{len(document.findings)}",
+        f"- 资产类型概览：经典待评估资产 {classical} 条 / 已采用 PQC 或混合资产 {pqc} 条 / 测试忽略 {ignored_tests} 条",
+        f"- 本地审查证据脱敏命中：{document.redacted_count}",
+        f"- Semgrep：{'已跳过' if summary.semgrep_skipped else '已运行本地规则'}",
+        "", "本报告基于静态证据。运行版本、线上握手和证书链信任状态由维护团队另行核对。",
+        "", "## 优先级与建议分布", "",
+        "| 优先级 | 数量 |", "| --- | ---: |",
+    ]
+    lines.extend(f"| {tier} | {counts[tier]} |" for tier in tiers)
+    lines.extend(["", "| 建议标签 | 数量 |", "| --- | ---: |"])
+    lines.extend(f"| {_escape(action)} | {count} |" for action, count in sorted(actions.items()))
+    if not actions:
+        lines.append("| 无发现 | 0 |")
+
+    lines.extend(["", "## 扫描覆盖", ""])
+    if summary.parser_modes:
+        for mode, count in sorted(summary.parser_modes.items()):
+            lines.append(f"- {_escape(mode)}：{count}")
+    for warning in summary.warnings + document.warnings:
+        lines.append(f"- {_escape(warning)}")
+    if summary.dependencies:
+        lines.extend([
+            "", "### 声明的库与运行时", "", "| 位置 | 库 / 运行时 | 声明 | 记录类型 |",
+            "| --- | --- | --- | --- |",
+        ])
+        for dep in summary.dependencies:
+            lines.append(
+                f"| {_escape(dep.file_path)}:{dep.start_line} | {_escape(dep.library)} "
+                f"| {_escape(dep.version or '未知')} | {_escape(dep.definition)} |"
+            )
+
+    lines.extend(["", "## 发现与人工迁移评估", ""])
+    ordered = sorted(document.findings, key=lambda item: (
+        item.hndl_risk_tier, item.evidence.file_path, item.evidence.start_line, item.finding_id,
+    ))
+    if not ordered:
+        lines.append("本次覆盖的文件中未发现匹配项。")
+    for item in ordered:
+        evidence = item.evidence
+        location = f"{_escape(evidence.file_path)}:{evidence.start_line}"
+        if evidence.end_line != evidence.start_line:
+            location += f"–{evidence.end_line}"
+        lines.extend([
+            f"### {item.hndl_risk_tier} · {_escape(evidence.algorithm)}", "",
+            f"- 位置：{location}（{_escape(evidence.symbol_name)}）",
+            f"- 用途：{_escape(item.crypto_role)}；协议边界：{_escape(item.protocol_boundary)}"
+            f"；置信度：{_escape(evidence.confidence)}",
+            f"- 库或运行时：{_escape(evidence.library or '未知')}"
+            f"；声明版本：{_escape(evidence.library_version or '未知，待人工核查')}",
+            f"- 审查建议：{_escape(item.recommended_action)}",
+            f"- 风险依据：{_escape(item.rationale)}",
+            f"- 人工核对：{_escape(item.migration_notes)}",
+        ])
+        for reference in item.references:
+            link = _reference_url(reference.url)
+            if link:
+                title = _escape(reference.title)
+                version = _escape(reference.source_version)
+                lines.append(f"- 资料：[{title}](<{link}>)（{version}）")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
